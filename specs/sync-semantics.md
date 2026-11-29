@@ -78,7 +78,8 @@ authorized `ReadWrite` member.
 | `cmp(R.vv, L.vv)` | Action |
 |---|---|
 | `L` absent | Adopt `R` (fetch content unless deleted/dir). |
-| `Less` or `Equal` | Nothing. |
+| `Less` | Nothing. |
+| `Equal` | Nothing if the entries are identical; otherwise as `Concurrent` ([S-RC-7]). |
 | `Greater` | Adopt `R` (subject to [S-SM-1]). |
 | `Concurrent` | Conflict resolution below. |
 
@@ -100,6 +101,11 @@ authorized `ReadWrite` member.
   Because the name is derived only from the loser entry, two devices holding the same loser
   create the same conflict path with the same content, which then merges by [S-RC-1].
 - **[S-RC-5]** The conflict copy is a new ordinary file, scanned and synced normally.
+- **[S-RC-7]** Two entries with **equal** vectors but different content or metadata (possible
+  when different devices resolve different conflict pairs to the same merged vector) are
+  resolved by exactly the same rules as concurrent entries. Without this rule such devices
+  would each consider the other up to date and diverge silently. (Found by the gossip
+  property test in `synth-core`.)
 - **[S-RC-6]** Content is never merged automatically. *(future)* Per-type merge plugins MAY be
   added for text/structured formats.
 

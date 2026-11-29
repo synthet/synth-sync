@@ -5,3 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde = { workspace = true }
+postcard = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+unicode-normalization = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
