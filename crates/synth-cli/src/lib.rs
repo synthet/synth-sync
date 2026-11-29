@@ -5,4 +5,5 @@ pub mod instance;
 pub mod keyacl;
 pub mod logon;
 pub mod run;
+pub mod shortcut;
 pub mod tray_state;

@@ -99,8 +99,9 @@ synth-sync --home <home> autostart uninstall
 ```
 
 `install` copies both programs into the per-user Programs folder (a running tray is renamed
-aside, so upgrades work) and registers a per-user logon task for the installed tray; no admin
-rights are needed. Start at logon is only registered for an installed copy, never for a build or
+aside, so upgrades work), writes the Synth Sync icon there, creates a **Synth Sync** desktop
+shortcut that starts the tray (`--no-shortcut` skips it), and registers a per-user logon task for
+the installed tray; no admin rights are needed. Start at logon is only registered for an installed copy, never for a build or
 download folder (`autostart install --exe <path>` overrides this deliberately).
 
 Run `install` on each PC yourself. Do not register the task on another PC through remote

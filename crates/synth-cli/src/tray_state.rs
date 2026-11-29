@@ -162,6 +162,52 @@ impl Level {
     }
 }
 
+/// A Windows `.ico` with one 32-bit image per size (PNG-free DIB entries, alpha in the pixels).
+pub fn ico_bytes(level: Level, sizes: &[u32]) -> Vec<u8> {
+    let images: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|&s| {
+            let rgba = icon_rgba(level, s);
+            let mask_row = s.div_ceil(32) * 4;
+            let mut img = Vec::with_capacity(40 + (s * s * 4 + mask_row * s) as usize);
+            for v in [40u32, s, 2 * s] {
+                img.extend_from_slice(&v.to_le_bytes());
+            }
+            img.extend_from_slice(&1u16.to_le_bytes()); // planes
+            img.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+            img.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+            img.extend_from_slice(&(s * s * 4 + mask_row * s).to_le_bytes());
+            img.extend_from_slice(&[0u8; 16]); // resolution, palette
+            for y in (0..s).rev() {
+                for x in 0..s {
+                    let i = ((y * s + x) * 4) as usize;
+                    img.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
+                }
+            }
+            img.resize(img.len() + (mask_row * s) as usize, 0); // AND mask: alpha decides
+            img
+        })
+        .collect();
+    let mut out = Vec::new();
+    for v in [0u16, 1, sizes.len() as u16] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut offset = 6 + 16 * sizes.len();
+    for (&s, img) in sizes.iter().zip(&images) {
+        let b = if s >= 256 { 0 } else { s as u8 };
+        out.extend_from_slice(&[b, b, 0, 0]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&(img.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += img.len();
+    }
+    for img in images {
+        out.extend_from_slice(&img);
+    }
+    out
+}
+
 /// A square RGBA icon: a coloured disc with a white ring of two sync arrows. Drawn in code
 /// (4x supersampled) so each level gets its own colour without image assets.
 pub fn icon_rgba(level: Level, size: u32) -> Vec<u8> {
@@ -327,6 +373,36 @@ mod tests {
         );
         let ok = snap(1, vec![share("Docs")]);
         assert_eq!(ok.share_line(0, Path::new("/x/Docs")), "Docs: 12 items");
+    }
+
+    #[test]
+    fn ico_file_has_one_valid_entry_per_size() {
+        let sizes = [16u32, 32, 48, 256];
+        let b = ico_bytes(Level::Ok, &sizes);
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        assert!(b.len() > 6);
+        assert_eq!(
+            (u16_at(0), u16_at(2), u16_at(4)),
+            (0, 1, sizes.len() as u16)
+        );
+        for (i, &s) in sizes.iter().enumerate() {
+            let e = 6 + i * 16;
+            let w = if b[e] == 0 { 256 } else { b[e] as u32 };
+            assert_eq!(w, s);
+            assert_eq!(u16_at(e + 6), 32, "bits per pixel");
+            let (len, off) = (u32_at(e + 8) as usize, u32_at(e + 12) as usize);
+            assert!(off + len <= b.len());
+            // BITMAPINFOHEADER: size 40, width s, height 2s (XOR + AND masks).
+            assert_eq!(u32_at(off), 40);
+            assert_eq!(u32_at(off + 4), s);
+            assert_eq!(u32_at(off + 8), 2 * s);
+            // Centre pixel (rows are bottom-up, BGRA) is the level colour, opaque.
+            let row = s / 2;
+            let p = off + 40 + ((row * s + s / 2) * 4) as usize;
+            let [r, g, bl] = Level::Ok.rgb();
+            assert_eq!(&b[p..p + 4], &[bl, g, r, 255]);
+        }
     }
 
     #[test]

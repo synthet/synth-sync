@@ -55,6 +55,9 @@ enum Cmd {
         /// Also start the tray now.
         #[arg(long)]
         start: bool,
+        /// Do not create the "Synth Sync" desktop shortcut.
+        #[arg(long)]
+        no_shortcut: bool,
     },
     /// Start the tray app (which runs the sync node) at logon (Windows).
     #[command(subcommand)]
@@ -191,7 +194,7 @@ async fn main() -> Result<()> {
             println!("{id}");
         }
         Cmd::Id => println!("{}", load(&home)?.device_id),
-        Cmd::Install { start } => {
+        Cmd::Install { start, no_shortcut } => {
             let dir = synth_cli::logon::install_dir()
                 .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set"))?;
             let src = std::env::current_exe()?
@@ -202,6 +205,27 @@ async fn main() -> Result<()> {
                 println!("installed {}", f.display());
             }
             let tray = dir.join(synth_cli::logon::PROGRAMS[1]);
+            let icon = dir.join("synth-sync.ico");
+            std::fs::write(
+                &icon,
+                synth_cli::tray_state::ico_bytes(
+                    synth_cli::tray_state::Level::Ok,
+                    &[16, 20, 24, 32, 40, 48, 64, 96, 128],
+                ),
+            )?;
+            println!("installed {}", icon.display());
+            if !no_shortcut {
+                let lnk = synth_cli::shortcut::desktop_dir()?.join("Synth Sync.lnk");
+                let home_abs = std::path::absolute(&home)?;
+                synth_cli::shortcut::create(
+                    &lnk,
+                    &tray,
+                    &format!("--home \"{}\"", home_abs.display()),
+                    &icon,
+                    &dir,
+                )?;
+                println!("desktop shortcut {}", lnk.display());
+            }
             println!(
                 "start at logon: {}",
                 synth_cli::logon::install(&home, Some(tray), start)?
