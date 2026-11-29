@@ -6,7 +6,7 @@
 //!   once the row has been reconciled.
 //! * `blocked`: paths that could not be applied ([S-SM-3]).
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use synth_core::{DeviceId, FileEntry, RelPath, ShareId};
 
@@ -108,7 +108,10 @@ impl Store {
         let cur: Option<Vec<u8>> = tx
             .query_row("SELECT value FROM meta WHERE key='seq'", [], |r| r.get(0))
             .optional()?;
-        let next = cur.map(|b| i64::from_be_bytes(b.try_into().unwrap_or([0; 8]))).unwrap_or(0) + 1;
+        let next = cur
+            .map(|b| i64::from_be_bytes(b.try_into().unwrap_or([0; 8])))
+            .unwrap_or(0)
+            + 1;
         tx.execute(
             "INSERT INTO meta(key,value) VALUES('seq',?1) ON CONFLICT(key) DO UPDATE SET value=?1",
             [&next.to_be_bytes()[..]],
@@ -126,7 +129,9 @@ impl Store {
     }
 
     pub fn list(&self, share: &ShareId) -> Result<Vec<FileEntry>> {
-        let mut st = self.conn.prepare("SELECT data FROM entries WHERE share=?1 ORDER BY path")?;
+        let mut st = self
+            .conn
+            .prepare("SELECT data FROM entries WHERE share=?1 ORDER BY path")?;
         let rows = st.query_map([&share.0[..]], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|b| dec(&b?)).collect()
     }
@@ -165,7 +170,12 @@ impl Store {
         rows.map(|r| Ok(RelPath::parse(&r?)?)).collect()
     }
 
-    pub fn put_remote(&mut self, share: &ShareId, peer: &DeviceId, entries: &[FileEntry]) -> Result<()> {
+    pub fn put_remote(
+        &mut self,
+        share: &ShareId,
+        peer: &DeviceId,
+        entries: &[FileEntry],
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
             let mut st = tx.prepare(
@@ -198,7 +208,12 @@ impl Store {
     }
 
     /// Peers whose latest advertised entry for `path` has this content hash.
-    pub fn peers_with(&self, share: &ShareId, path: &RelPath, hash: &[u8; 32]) -> Result<Vec<DeviceId>> {
+    pub fn peers_with(
+        &self,
+        share: &ShareId,
+        path: &RelPath,
+        hash: &[u8; 32],
+    ) -> Result<Vec<DeviceId>> {
         let mut st = self
             .conn
             .prepare("SELECT peer, data FROM remote WHERE share=?1 AND path=?2")?;
@@ -210,7 +225,9 @@ impl Store {
             let (p, b) = r?;
             let e = dec(&b)?;
             if !e.deleted && &e.hash == hash {
-                out.push(DeviceId(p.try_into().map_err(|_| anyhow::anyhow!("bad peer id"))?));
+                out.push(DeviceId(
+                    p.try_into().map_err(|_| anyhow::anyhow!("bad peer id"))?,
+                ));
             }
         }
         Ok(out)
@@ -227,7 +244,8 @@ impl Store {
     }
 
     pub fn mark_all_remote_dirty(&self, share: &ShareId) -> Result<()> {
-        self.conn.execute("UPDATE remote SET dirty=1 WHERE share=?1", [&share.0[..]])?;
+        self.conn
+            .execute("UPDATE remote SET dirty=1 WHERE share=?1", [&share.0[..]])?;
         Ok(())
     }
 
@@ -241,7 +259,9 @@ impl Store {
     }
 
     pub fn blocked(&self, share: &ShareId) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare("SELECT path, reason FROM blocked WHERE share=?1 ORDER BY path")?;
+        let mut st = self
+            .conn
+            .prepare("SELECT path, reason FROM blocked WHERE share=?1 ORDER BY path")?;
         let rows = st.query_map([&share.0[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -274,8 +294,19 @@ mod tests {
         let b = s.put(&sh, &e("b", 1)).unwrap();
         let a2 = s.put(&sh, &e("a", 2)).unwrap();
         assert!(a < b && b < a2);
-        assert_eq!(s.get(&sh, &RelPath::parse("a").unwrap()).unwrap().unwrap().hash, [2; 32]);
-        let since: Vec<_> = s.since(&sh, b - 1).unwrap().into_iter().map(|(_, e)| e.path.to_string()).collect();
+        assert_eq!(
+            s.get(&sh, &RelPath::parse("a").unwrap())
+                .unwrap()
+                .unwrap()
+                .hash,
+            [2; 32]
+        );
+        let since: Vec<_> = s
+            .since(&sh, b - 1)
+            .unwrap()
+            .into_iter()
+            .map(|(_, e)| e.path.to_string())
+            .collect();
         assert_eq!(since, vec!["b", "a"]);
         assert_eq!(s.max_seq().unwrap(), a2);
         assert_eq!(s.find_by_hash(&sh, &[2; 32]).unwrap().len(), 1);
@@ -288,9 +319,15 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let sh = ShareId([1; 16]);
         s.put(&sh, &e("Dir/IMG.NEF", 1)).unwrap();
-        let c = s.colliding(&sh, &RelPath::parse("dir/img.nef").unwrap()).unwrap();
+        let c = s
+            .colliding(&sh, &RelPath::parse("dir/img.nef").unwrap())
+            .unwrap();
         assert_eq!(c.len(), 1);
-        assert!(s.colliding(&sh, &RelPath::parse("Dir/IMG.NEF").unwrap()).unwrap().is_empty());
+        assert!(
+            s.colliding(&sh, &RelPath::parse("Dir/IMG.NEF").unwrap())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -306,7 +343,11 @@ mod tests {
         assert_eq!(s.dirty_remote(&sh).unwrap().len(), 1);
         s.clear_dirty(&sh, &p, &e("a", 2)).unwrap();
         assert!(s.dirty_remote(&sh).unwrap().is_empty());
-        assert_eq!(s.peers_with(&sh, &RelPath::parse("a").unwrap(), &[2; 32]).unwrap(), vec![p]);
+        assert_eq!(
+            s.peers_with(&sh, &RelPath::parse("a").unwrap(), &[2; 32])
+                .unwrap(),
+            vec![p]
+        );
     }
 
     #[test]

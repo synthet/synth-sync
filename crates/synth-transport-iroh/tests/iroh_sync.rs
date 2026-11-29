@@ -5,7 +5,7 @@ use std::time::Duration;
 use synth_core::ShareId;
 use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig};
 use synth_transport::{PeerAddr, Transport};
-use synth_transport_iroh::{device_id_for, generate_secret, IrohOptions, IrohTransport};
+use synth_transport_iroh::{IrohOptions, IrohTransport, device_id_for, generate_secret};
 
 const SHARE: ShareId = ShareId([7; 16]);
 
@@ -16,7 +16,10 @@ fn cfg(dir: &Path, name: &str, peer: PeerAddr) -> NodeConfig {
         shares: vec![ShareConfig {
             id: SHARE,
             root: dir.join(name).join("share"),
-            members: vec![Member { device: peer.id, role: Role::ReadWrite }],
+            members: vec![Member {
+                device: peer.id,
+                role: Role::ReadWrite,
+            }],
             self_role: Role::ReadWrite,
             case_insensitive: None,
         }],
@@ -41,25 +44,43 @@ async fn wait(what: &str, f: impl Fn() -> bool) {
 async fn two_nodes_over_iroh_loopback() {
     let dir = tempfile::tempdir().unwrap();
     let (sa, sb) = (generate_secret(), generate_secret());
-    let opts = IrohOptions { bind: vec!["127.0.0.1:0".parse().unwrap()], relays: vec![] };
+    let opts = IrohOptions {
+        bind: vec!["127.0.0.1:0".parse().unwrap()],
+        relays: vec![],
+    };
     let ta = Arc::new(IrohTransport::bind(sa, opts.clone()).await.unwrap());
     let tb = Arc::new(IrohTransport::bind(sb, opts).await.unwrap());
     assert_eq!(ta.local_id(), device_id_for(&sa));
-    let addr_a = PeerAddr { id: ta.local_id(), addrs: ta.local_addrs() };
-    let addr_b = PeerAddr { id: tb.local_id(), addrs: tb.local_addrs() };
-    assert!(addr_a.addrs.iter().all(|a| a.ip().is_loopback()), "{:?}", addr_a.addrs);
+    let addr_a = PeerAddr {
+        id: ta.local_id(),
+        addrs: ta.local_addrs(),
+    };
+    let addr_b = PeerAddr {
+        id: tb.local_id(),
+        addrs: tb.local_addrs(),
+    };
+    assert!(
+        addr_a.addrs.iter().all(|a| a.ip().is_loopback()),
+        "{:?}",
+        addr_a.addrs
+    );
 
     let a = Node::start(cfg(dir.path(), "a", addr_b), ta).await.unwrap();
     let b = Node::start(cfg(dir.path(), "b", addr_a), tb).await.unwrap();
     let ra = dir.path().join("a/share");
     let rb = dir.path().join("b/share");
 
-    let big: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i * 31 % 253) as u8).collect();
+    let big: Vec<u8> = (0..3 * 1024 * 1024 + 17)
+        .map(|i| (i * 31 % 253) as u8)
+        .collect();
     std::fs::create_dir_all(ra.join("raw")).unwrap();
     std::fs::write(ra.join("raw/DSC_0001.NEF"), &big).unwrap();
     std::fs::write(ra.join("raw/DSC_0001.xmp"), b"<x/>").unwrap();
     a.scan_now().await.unwrap();
-    wait("B receives over QUIC", || std::fs::read(rb.join("raw/DSC_0001.NEF")).ok().as_deref() == Some(&big[..])).await;
+    wait("B receives over QUIC", || {
+        std::fs::read(rb.join("raw/DSC_0001.NEF")).ok().as_deref() == Some(&big[..])
+    })
+    .await;
 
     std::fs::write(rb.join("from-b.txt"), b"hello A").unwrap();
     b.scan_now().await.unwrap();
@@ -71,4 +92,68 @@ async fn two_nodes_over_iroh_loopback() {
     println!("A sees B via {}", peers[0].1);
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// Engine throughput over Iroh loopback (run: cargo test --release -p synth-transport-iroh
+/// --test iroh_sync -- --ignored --nocapture). Includes scan/hash on A, block fetch, per-block
+/// verification, final whole-file hash and atomic install on B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn bench_engine_sync_throughput() {
+    let mib: usize = std::env::var("BENCH_MIB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+    let dir = tempfile::tempdir().unwrap();
+    let opts = IrohOptions {
+        bind: vec!["127.0.0.1:0".parse().unwrap()],
+        relays: vec![],
+    };
+    let ta = Arc::new(
+        IrohTransport::bind(generate_secret(), opts.clone())
+            .await
+            .unwrap(),
+    );
+    let tb = Arc::new(IrohTransport::bind(generate_secret(), opts).await.unwrap());
+    let addr_a = PeerAddr {
+        id: ta.local_id(),
+        addrs: ta.local_addrs(),
+    };
+    let addr_b = PeerAddr {
+        id: tb.local_id(),
+        addrs: tb.local_addrs(),
+    };
+    let mut ca = cfg(dir.path(), "a", addr_b);
+    ca.scan_interval = Duration::from_secs(3600);
+    let mut cb = cfg(dir.path(), "b", addr_a);
+    cb.scan_interval = Duration::from_secs(3600);
+    let a = Node::start(ca, ta).await.unwrap();
+    let _b = Node::start(cb, tb).await.unwrap();
+    let ra = dir.path().join("a/share");
+    let rb = dir.path().join("b/share");
+    let data: Vec<u8> = (0..mib * 1024 * 1024)
+        .map(|i| (i as u64).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(17) as u8)
+        .collect();
+    std::fs::write(ra.join("big.bin"), &data).unwrap();
+    let t_scan = std::time::Instant::now();
+    a.scan_now().await.unwrap();
+    let scan = t_scan.elapsed();
+    let t = std::time::Instant::now();
+    loop {
+        if std::fs::metadata(rb.join("big.bin"))
+            .map(|m| m.len() as usize == data.len())
+            .unwrap_or(false)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let d = t.elapsed();
+    assert_eq!(std::fs::read(rb.join("big.bin")).unwrap(), data);
+    println!(
+        "engine: scan+hash {mib} MiB on A {:.2}s; sync to B {:.2}s = {:.0} Mbit/s",
+        scan.as_secs_f64(),
+        d.as_secs_f64(),
+        mib as f64 * 8.388608 / d.as_secs_f64()
+    );
 }

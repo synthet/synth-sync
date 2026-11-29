@@ -11,11 +11,23 @@ pub const INDEX_BATCH: usize = 1000;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     /// First message on the control stream in each direction.
-    Hello { version: u32, device_name: String, shares: Vec<ShareId> },
+    Hello {
+        version: u32,
+        device_name: String,
+        shares: Vec<ShareId>,
+    },
     /// [S-IX-2] `full` marks the start of a full index for that share.
-    Index { share: ShareId, entries: Vec<FileEntry>, full: bool },
+    Index {
+        share: ShareId,
+        entries: Vec<FileEntry>,
+        full: bool,
+    },
     /// [S-CT-2] request one block on a fresh bidirectional stream.
-    BlockRequest { share: ShareId, hash: [u8; 32], index: u32 },
+    BlockRequest {
+        share: ShareId,
+        hash: [u8; 32],
+        index: u32,
+    },
     BlockResponse(BlockResponse),
 }
 
@@ -39,7 +51,11 @@ mod tests {
     use super::*;
     #[test]
     fn roundtrip() {
-        let m = Message::Hello { version: PROTOCOL_VERSION, device_name: "x".into(), shares: vec![ShareId([7; 16])] };
+        let m = Message::Hello {
+            version: PROTOCOL_VERSION,
+            device_name: "x".into(),
+            shares: vec![ShareId([7; 16])],
+        };
         assert_eq!(decode(&encode(&m)).unwrap(), m);
         assert!(decode(&[0xff, 0xff, 0xff]).is_err());
     }

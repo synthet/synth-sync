@@ -1,11 +1,11 @@
 //! Applying remote entries: reconcile, fetch blocks, install ([S-RC-*], [S-CT-*], [S-TB-*]).
-use crate::{scan, Inner, Role, Stats};
-use anyhow::{anyhow, bail, Result};
+use crate::{Inner, Role, Stats, scan};
+use anyhow::{Result, anyhow, bail};
 use std::path::PathBuf;
 use std::sync::Arc;
 use synth_core::conflict::conflict_path;
 use synth_core::protocol::BlockResponse;
-use synth_core::{reconcile, Action, DeviceId, EntryKind, FileEntry, ShareId};
+use synth_core::{Action, DeviceId, EntryKind, FileEntry, ShareId, reconcile};
 use tokio::sync::MutexGuard;
 
 enum Outcome {
@@ -32,7 +32,13 @@ pub(crate) async fn pull_loop(inner: Arc<Inner>) {
 pub(crate) async fn pull_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()> {
     let mut rows = inner.store().dirty_remote(share)?;
     // [S-TB-2]: creations shallowest first, deletions deepest first.
-    rows.sort_by_key(|(_, e)| if e.deleted { (1, usize::MAX - e.path.depth()) } else { (0, e.path.depth()) });
+    rows.sort_by_key(|(_, e)| {
+        if e.deleted {
+            (1, usize::MAX - e.path.depth())
+        } else {
+            (0, e.path.depth())
+        }
+    });
     let mut retry = false;
     for (peer, remote) in rows {
         match process(inner, share, &peer, &remote).await {
@@ -40,7 +46,9 @@ pub(crate) async fn pull_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()
             Ok(Outcome::Retry) => retry = true,
             Err(e) => {
                 tracing::info!(path = %remote.path, "blocked: {e:#}");
-                inner.store().set_blocked(share, &remote.path, &format!("{e:#}"))?;
+                inner
+                    .store()
+                    .set_blocked(share, &remote.path, &format!("{e:#}"))?;
             }
         }
     }
@@ -50,7 +58,12 @@ pub(crate) async fn pull_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()
     Ok(())
 }
 
-async fn process(inner: &Arc<Inner>, share: &ShareId, peer: &DeviceId, remote: &FileEntry) -> Result<Outcome> {
+async fn process(
+    inner: &Arc<Inner>,
+    share: &ShareId,
+    peer: &DeviceId,
+    remote: &FileEntry,
+) -> Result<Outcome> {
     match inner.role_of(share, peer) {
         None => return Ok(Outcome::Done),
         Some(Role::ReadOnly) => {
@@ -78,7 +91,18 @@ async fn process(inner: &Arc<Inner>, share: &ShareId, peer: &DeviceId, remote: &
             inner.put_local(share, &e)?;
             Ok(Outcome::Done)
         }
-        Action::Adopt(e) => apply(inner, share, guard, local.clone(), local.as_ref(), &e, *peer).await,
+        Action::Adopt(e) => {
+            apply(
+                inner,
+                share,
+                guard,
+                local.clone(),
+                local.as_ref(),
+                &e,
+                *peer,
+            )
+            .await
+        }
         Action::Conflict { resolved, loser } => {
             Stats::inc(&inner.stats.conflicts);
             // The local entry is the loser: preserve it, then install the winner ([S-RC-4]).
@@ -95,7 +119,16 @@ async fn process(inner: &Arc<Inner>, share: &ShareId, peer: &DeviceId, remote: &
             } else {
                 local.clone()
             };
-            apply(inner, share, guard, local.clone(), expect.as_ref(), &resolved, *peer).await
+            apply(
+                inner,
+                share,
+                guard,
+                local.clone(),
+                expect.as_ref(),
+                &resolved,
+                *peer,
+            )
+            .await
         }
     }
 }
@@ -126,7 +159,11 @@ async fn mismatch(
                 inner.put_local(share, want)?;
                 return Ok(Outcome::Done);
             }
-            let pseudo = FileEntry { mtime_ns: item.mtime_ns, modified_by: inner.me, ..want.clone() };
+            let pseudo = FileEntry {
+                mtime_ns: item.mtime_ns,
+                modified_by: inner.me,
+                ..want.clone()
+            };
             synth_fs::rename_within(root, &want.path, &conflict_path(&pseudo)?)?;
             Box::pin(apply(inner, share, guard, local.cloned(), None, want, peer)).await
         }
@@ -160,7 +197,10 @@ async fn apply(
                     // [S-TB-3]: local content keeps the directory alive.
                     let x = expect.expect("dir exists");
                     let keep = FileEntry {
-                        version: x.version.merge(&e.version).bumped(inner.me.short(), synth_fs::now_secs()),
+                        version: x
+                            .version
+                            .merge(&e.version)
+                            .bumped(inner.me.short(), synth_fs::now_secs()),
                         modified_by: inner.me,
                         ..x.clone()
                     };
@@ -199,7 +239,8 @@ async fn apply(
                     bail!("case/normalization collision with on-disk {other}");
                 }
             }
-            if disk_kind == Some(EntryKind::Dir) && !synth_fs::remove_dir_if_empty(&root, &e.path)? {
+            if disk_kind == Some(EntryKind::Dir) && !synth_fs::remove_dir_if_empty(&root, &e.path)?
+            {
                 bail!("directory not empty, cannot replace with file");
             }
             drop(guard);
@@ -219,7 +260,13 @@ async fn apply(
 }
 
 /// Assemble `e` in the staging area, reusing verified local data ([S-CT-3], [S-CT-4]).
-async fn fetch(inner: &Arc<Inner>, share: &ShareId, e: &FileEntry, src: DeviceId, expect: Option<&FileEntry>) -> Result<PathBuf> {
+async fn fetch(
+    inner: &Arc<Inner>,
+    share: &ShareId,
+    e: &FileEntry,
+    src: DeviceId,
+    expect: Option<&FileEntry>,
+) -> Result<PathBuf> {
     let root = inner.shares[share].cfg.root.clone();
     let staged = synth_fs::part_path(&root, &e.hash)?;
     // Local sources: the file currently at this path, and any live file with the same content
@@ -235,7 +282,11 @@ async fn fetch(inner: &Arc<Inner>, share: &ShareId, e: &FileEntry, src: DeviceId
     }
     let (staged2, blocks, size) = (staged.clone(), e.blocks.clone(), e.size);
     let (have, reused) = tokio::task::spawn_blocking(move || -> Result<(Vec<bool>, u64)> {
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&staged2)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&staged2)?;
         f.set_len(size)?;
         drop(f);
         let mut have = synth_fs::verified_blocks(&staged2, &blocks);
@@ -272,7 +323,9 @@ async fn fetch(inner: &Arc<Inner>, share: &ShareId, e: &FileEntry, src: DeviceId
         }
         let mut got = false;
         for p in &sources {
-            let Some(conn) = inner.conn_to(p) else { continue };
+            let Some(conn) = inner.conn_to(p) else {
+                continue;
+            };
             match crate::net::request_block(&conn, *share, e.hash, i as u32).await {
                 Ok(BlockResponse::Data(d)) if blake3::hash(&d).as_bytes() == want => {
                     synth_fs::write_block(&staged, i as u32, &d)?;
@@ -280,16 +333,22 @@ async fn fetch(inner: &Arc<Inner>, share: &ShareId, e: &FileEntry, src: DeviceId
                     got = true;
                     break;
                 }
-                Ok(other) => tracing::debug!(peer = %p, block = i, "block not served: {:?}", matches!(other, BlockResponse::Data(_))),
+                Ok(other) => {
+                    tracing::debug!(peer = %p, block = i, "block not served: {:?}", matches!(other, BlockResponse::Data(_)))
+                }
                 Err(err) => tracing::debug!(peer = %p, block = i, "block request failed: {err:#}"),
             }
         }
         if !got {
-            return Err(anyhow!("block {i} of {} unavailable from connected peers", e.path));
+            return Err(anyhow!(
+                "block {i} of {} unavailable from connected peers",
+                e.path
+            ));
         }
     }
     let staged2 = staged.clone();
-    let (size, hash, _) = tokio::task::spawn_blocking(move || synth_fs::hash_file(&staged2)).await??;
+    let (size, hash, _) =
+        tokio::task::spawn_blocking(move || synth_fs::hash_file(&staged2)).await??;
     if hash != e.hash || size != e.size {
         let _ = std::fs::remove_file(&staged);
         bail!("assembled file failed verification");

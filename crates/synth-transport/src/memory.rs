@@ -29,7 +29,11 @@ impl MemoryNetwork {
     pub fn endpoint(&self, id: DeviceId) -> MemoryTransport {
         let (tx, rx) = mpsc::unbounded_channel();
         self.0.lock().unwrap().listeners.insert(id, tx);
-        MemoryTransport { id, net: self.clone(), incoming: tokio::sync::Mutex::new(rx) }
+        MemoryTransport {
+            id,
+            net: self.clone(),
+            incoming: tokio::sync::Mutex::new(rx),
+        }
     }
 
     /// Make a pair (un)reachable. Blocking also tears down live connections between them.
@@ -94,7 +98,9 @@ impl Connection for MemConn {
             bail!("connection closed");
         }
         let (mine, theirs) = stream_pair();
-        self.out.send(theirs).map_err(|_| anyhow::anyhow!("connection closed"))?;
+        self.out
+            .send(theirs)
+            .map_err(|_| anyhow::anyhow!("connection closed"))?;
         Ok(mine)
     }
     async fn accept_bi(&self) -> Result<StreamPair> {
@@ -127,13 +133,29 @@ impl Transport for MemoryTransport {
         if st.blocked.contains(&key(self.id, peer.id)) {
             bail!("unreachable");
         }
-        let listener = st.listeners.get(&peer.id).cloned().ok_or_else(|| anyhow::anyhow!("no such peer"))?;
+        let listener = st
+            .listeners
+            .get(&peer.id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no such peer"))?;
         let closed = Arc::new(watch::channel(false).0);
         let (a_tx, a_rx) = mpsc::unbounded_channel();
         let (b_tx, b_rx) = mpsc::unbounded_channel();
-        let mine = Arc::new(MemConn { remote: peer.id, out: a_tx, inc: tokio::sync::Mutex::new(b_rx), closed: closed.clone() });
-        let theirs = Arc::new(MemConn { remote: self.id, out: b_tx, inc: tokio::sync::Mutex::new(a_rx), closed: closed.clone() });
-        listener.send(theirs).map_err(|_| anyhow::anyhow!("peer not listening"))?;
+        let mine = Arc::new(MemConn {
+            remote: peer.id,
+            out: a_tx,
+            inc: tokio::sync::Mutex::new(b_rx),
+            closed: closed.clone(),
+        });
+        let theirs = Arc::new(MemConn {
+            remote: self.id,
+            out: b_tx,
+            inc: tokio::sync::Mutex::new(a_rx),
+            closed: closed.clone(),
+        });
+        listener
+            .send(theirs)
+            .map_err(|_| anyhow::anyhow!("peer not listening"))?;
         st.live.push((self.id, peer.id, closed));
         Ok(mine)
     }
@@ -168,16 +190,35 @@ mod tests {
         let (a, b) = (DeviceId([1; 32]), DeviceId([2; 32]));
         let ta = net.endpoint(a);
         let tb = net.endpoint(b);
-        let ca = ta.connect(&PeerAddr { id: b, addrs: vec![] }).await.unwrap();
+        let ca = ta
+            .connect(&PeerAddr {
+                id: b,
+                addrs: vec![],
+            })
+            .await
+            .unwrap();
         let cb = tb.accept().await.unwrap();
         assert_eq!(cb.remote_id(), a);
         let (mut w, _r) = ca.open_bi().await.unwrap();
-        let hello = Message::Hello { version: PROTOCOL_VERSION, device_name: "a".into(), shares: vec![] };
+        let hello = Message::Hello {
+            version: PROTOCOL_VERSION,
+            device_name: "a".into(),
+            shares: vec![],
+        };
         write_msg(&mut w, &hello).await.unwrap();
         let (_w2, mut r2) = cb.accept_bi().await.unwrap();
         assert_eq!(read_msg(&mut r2).await.unwrap().unwrap(), hello);
         net.set_link(a, b, false);
-        tokio::time::timeout(std::time::Duration::from_secs(1), cb.closed()).await.unwrap();
-        assert!(ta.connect(&PeerAddr { id: b, addrs: vec![] }).await.is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(1), cb.closed())
+            .await
+            .unwrap();
+        assert!(
+            ta.connect(&PeerAddr {
+                id: b,
+                addrs: vec![]
+            })
+            .await
+            .is_err()
+        );
     }
 }

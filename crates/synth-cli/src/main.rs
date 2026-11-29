@@ -1,5 +1,5 @@
 //! `synth-sync` command-line interface (Phase 1 spike).
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -9,13 +9,22 @@ use std::time::Duration;
 use synth_core::{DeviceId, ShareId};
 use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig};
 use synth_transport::{PeerAddr, Transport};
-use synth_transport_iroh::{device_id_for, generate_secret, IrohOptions, IrohTransport};
+use synth_transport_iroh::{IrohOptions, IrohTransport, device_id_for, generate_secret};
 
 #[derive(Parser)]
-#[command(name = "synth-sync", version, about = "Peer-to-peer folder sync with no vendor infrastructure")]
+#[command(
+    name = "synth-sync",
+    version,
+    about = "Peer-to-peer folder sync with no vendor infrastructure"
+)]
 struct Cli {
     /// Directory holding this device's key, config and index.
-    #[arg(long, global = true, env = "SYNTH_HOME", default_value = "~/.synth-sync")]
+    #[arg(
+        long,
+        global = true,
+        env = "SYNTH_HOME",
+        default_value = "~/.synth-sync"
+    )]
     home: String,
     #[command(subcommand)]
     cmd: Cmd,
@@ -55,7 +64,9 @@ enum Cmd {
 #[derive(Subcommand)]
 enum ShareCmd {
     /// Create a new share for a local folder; prints the share ID.
-    Create { path: PathBuf },
+    Create {
+        path: PathBuf,
+    },
     /// Add an existing share (by ID) on this device.
     Join {
         id: String,
@@ -113,17 +124,18 @@ fn default_scan() -> f64 {
 }
 
 fn home_dir(s: &str) -> PathBuf {
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(h) = std::env::var_os("HOME") {
-            return PathBuf::from(h).join(rest);
-        }
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Some(h) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(h).join(rest);
     }
     PathBuf::from(s)
 }
 
 fn load(home: &Path) -> Result<FileConfig> {
     let p = home.join("config.json");
-    let s = std::fs::read_to_string(&p).with_context(|| format!("read {} (run `synth-sync init`)", p.display()))?;
+    let s = std::fs::read_to_string(&p)
+        .with_context(|| format!("read {} (run `synth-sync init`)", p.display()))?;
     Ok(serde_json::from_str(&s)?)
 }
 
@@ -148,7 +160,9 @@ fn abs(p: &Path) -> Result<PathBuf> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
@@ -168,14 +182,31 @@ async fn main() -> Result<()> {
                 std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
             }
             let id = device_id_for(&secret);
-            save(&home, &FileConfig { name, device_id: id, listen, relays: vec![], shares: vec![], peers: vec![], scan_interval_secs: default_scan() })?;
+            save(
+                &home,
+                &FileConfig {
+                    name,
+                    device_id: id,
+                    listen,
+                    relays: vec![],
+                    shares: vec![],
+                    peers: vec![],
+                    scan_interval_secs: default_scan(),
+                },
+            )?;
             println!("{id}");
         }
         Cmd::Id => println!("{}", load(&home)?.device_id),
         Cmd::Share(ShareCmd::Create { path }) => {
             let mut c = load(&home)?;
             let id = ShareId::random();
-            c.shares.push(ShareConfig { id, root: abs(&path)?, members: vec![], self_role: Role::ReadWrite, case_insensitive: None });
+            c.shares.push(ShareConfig {
+                id,
+                root: abs(&path)?,
+                members: vec![],
+                self_role: Role::ReadWrite,
+                case_insensitive: None,
+            });
             save(&home, &c)?;
             println!("{id}");
         }
@@ -185,21 +216,45 @@ async fn main() -> Result<()> {
             if c.shares.iter().any(|s| s.id == id) {
                 bail!("share {id} already configured");
             }
-            c.shares.push(ShareConfig { id, root: abs(&path)?, members: vec![], self_role: role.into(), case_insensitive: None });
+            c.shares.push(ShareConfig {
+                id,
+                root: abs(&path)?,
+                members: vec![],
+                self_role: role.into(),
+                case_insensitive: None,
+            });
             save(&home, &c)?;
         }
         Cmd::Share(ShareCmd::List) => {
             for s in load(&home)?.shares {
-                println!("{}  {}  {:?}  members={}", s.id, s.root.display(), s.self_role, s.members.len());
+                println!(
+                    "{}  {}  {:?}  members={}",
+                    s.id,
+                    s.root.display(),
+                    s.self_role,
+                    s.members.len()
+                );
             }
         }
-        Cmd::Peer(PeerCmd::Add { id, addr, share, role }) => {
+        Cmd::Peer(PeerCmd::Add {
+            id,
+            addr,
+            share,
+            role,
+        }) => {
             let mut c = load(&home)?;
             let dev: DeviceId = id.parse()?;
             let share: ShareId = share.parse()?;
-            let s = c.shares.iter_mut().find(|s| s.id == share).ok_or_else(|| anyhow::anyhow!("unknown share {share}"))?;
+            let s = c
+                .shares
+                .iter_mut()
+                .find(|s| s.id == share)
+                .ok_or_else(|| anyhow::anyhow!("unknown share {share}"))?;
             s.members.retain(|m| m.device != dev);
-            s.members.push(Member { device: dev, role: role.into() });
+            s.members.push(Member {
+                device: dev,
+                role: role.into(),
+            });
             match c.peers.iter_mut().find(|p| p.id == dev) {
                 Some(p) => {
                     for a in addr {
@@ -208,7 +263,10 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                None => c.peers.push(PeerAddr { id: dev, addrs: addr }),
+                None => c.peers.push(PeerAddr {
+                    id: dev,
+                    addrs: addr,
+                }),
             }
             save(&home, &c)?;
         }
@@ -236,7 +294,16 @@ async fn daemon(home: &Path, status_every: u64) -> Result<()> {
     if device_id_for(&secret) != c.device_id {
         bail!("secret.key does not match config device_id");
     }
-    let transport = Arc::new(IrohTransport::bind(secret, IrohOptions { bind: c.listen.clone(), relays: c.relays.clone() }).await?);
+    let transport = Arc::new(
+        IrohTransport::bind(
+            secret,
+            IrohOptions {
+                bind: c.listen.clone(),
+                relays: c.relays.clone(),
+            },
+        )
+        .await?,
+    );
     let policy = if c.relays.is_empty() {
         "private: no discovery, no relays, direct addresses only".to_string()
     } else {
@@ -289,7 +356,10 @@ fn status(home: &Path, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         for o in out {
-            println!("{} {} live={} tombstones={} bytes={} blocked={}", o["share"], o["root"], o["live_entries"], o["tombstones"], o["bytes"], o["blocked"]);
+            println!(
+                "{} {} live={} tombstones={} bytes={} blocked={}",
+                o["share"], o["root"], o["live_entries"], o["tombstones"], o["bytes"], o["blocked"]
+            );
         }
     }
     Ok(())

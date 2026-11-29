@@ -1,12 +1,12 @@
 //! Connections, control streams, index exchange and block serving.
 use crate::{ConnHandle, Inner, Stats};
-use anyhow::{bail, Result};
-use std::sync::atomic::Ordering as AtomicOrdering;
+use anyhow::{Result, bail};
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
-use synth_core::protocol::{BlockResponse, Message, INDEX_BATCH, PROTOCOL_VERSION};
+use synth_core::protocol::{BlockResponse, INDEX_BATCH, Message, PROTOCOL_VERSION};
 use synth_core::{DeviceId, ShareId};
-use synth_transport::{read_msg, write_msg, Connection, RecvHalf, SendHalf};
+use synth_transport::{Connection, RecvHalf, SendHalf, read_msg, write_msg};
 use tokio::io::AsyncWriteExt;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -63,7 +63,14 @@ fn handle_conn(inner: &Arc<Inner>, conn: Arc<dyn Connection>, dialer: DeviceId) 
             }
             old.conn.close();
         }
-        conns.insert(peer, ConnHandle { conn: conn.clone(), dialer, serial });
+        conns.insert(
+            peer,
+            ConnHandle {
+                conn: conn.clone(),
+                dialer,
+                serial,
+            },
+        );
     }
     tracing::info!(%peer, path = conn.path_kind(), "connected");
     let i = inner.clone();
@@ -109,11 +116,21 @@ async fn run_dialer_control(inner: Arc<Inner>, conn: Arc<dyn Connection>) -> Res
     let (mut w, mut r) = conn.open_bi().await?;
     write_msg(&mut w, &hello(&inner, &peer)).await?;
     let theirs = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg(&mut r)).await??;
-    let Some(Message::Hello { version, shares, .. }) = theirs else { bail!("expected Hello") };
+    let Some(Message::Hello {
+        version, shares, ..
+    }) = theirs
+    else {
+        bail!("expected Hello")
+    };
     control(inner, conn, w, r, version, shares).await
 }
 
-async fn handle_stream(inner: Arc<Inner>, conn: Arc<dyn Connection>, mut w: SendHalf, mut r: RecvHalf) {
+async fn handle_stream(
+    inner: Arc<Inner>,
+    conn: Arc<dyn Connection>,
+    mut w: SendHalf,
+    mut r: RecvHalf,
+) {
     let peer = conn.remote_id();
     let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg(&mut r)).await {
         Ok(Ok(Some(m))) => m,
@@ -125,7 +142,9 @@ async fn handle_stream(inner: Arc<Inner>, conn: Arc<dyn Connection>, mut w: Send
         _ => return,
     };
     match first {
-        Message::Hello { version, shares, .. } => {
+        Message::Hello {
+            version, shares, ..
+        } => {
             if write_msg(&mut w, &hello(&inner, &peer)).await.is_err() {
                 return;
             }
@@ -155,8 +174,11 @@ async fn control(
     if version != PROTOCOL_VERSION {
         bail!("unsupported protocol version {version}");
     }
-    let shares: Vec<ShareId> =
-        inner.shares_with(&peer).into_iter().filter(|s| their_shares.contains(s)).collect();
+    let shares: Vec<ShareId> = inner
+        .shares_with(&peer)
+        .into_iter()
+        .filter(|s| their_shares.contains(s))
+        .collect();
     let sender = {
         let i = inner.clone();
         tokio::spawn(index_sender(i, shares, w))
@@ -203,10 +225,18 @@ async fn index_sender(inner: Arc<Inner>, shares: Vec<ShareId>, mut w: SendHalf) 
                 Ok(v) => v,
                 Err(_) => return,
             };
-            let entries: Vec<_> = batch.into_iter().filter(|(s, _)| *s <= cur).map(|(_, e)| e).collect();
+            let entries: Vec<_> = batch
+                .into_iter()
+                .filter(|(s, _)| *s <= cur)
+                .map(|(_, e)| e)
+                .collect();
             let mut first = last == 0;
             for chunk in entries.chunks(INDEX_BATCH) {
-                let m = Message::Index { share: *share, entries: chunk.to_vec(), full: first };
+                let m = Message::Index {
+                    share: *share,
+                    entries: chunk.to_vec(),
+                    full: first,
+                };
                 first = false;
                 if write_msg(&mut w, &m).await.is_err() {
                     return;
@@ -220,7 +250,13 @@ async fn index_sender(inner: Arc<Inner>, shares: Vec<ShareId>, mut w: SendHalf) 
     }
 }
 
-async fn serve_block(inner: &Arc<Inner>, peer: &DeviceId, share: &ShareId, hash: &[u8; 32], index: u32) -> BlockResponse {
+async fn serve_block(
+    inner: &Arc<Inner>,
+    peer: &DeviceId,
+    share: &ShareId,
+    hash: &[u8; 32],
+    index: u32,
+) -> BlockResponse {
     if inner.role_of(share, peer).is_none() {
         Stats::inc(&inner.stats.requests_denied);
         return BlockResponse::Denied;
@@ -229,11 +265,15 @@ async fn serve_block(inner: &Arc<Inner>, peer: &DeviceId, share: &ShareId, hash:
     let candidates = inner.store().find_by_hash(share, hash).unwrap_or_default();
     let res = tokio::task::spawn_blocking(move || {
         for c in candidates {
-            let Some(want) = c.blocks.get(index as usize) else { continue };
+            let Some(want) = c.blocks.get(index as usize) else {
+                continue;
+            };
             if !synth_fs::disk_matches(&root, &c.path, Some(&c)).unwrap_or(false) {
                 continue;
             }
-            let Ok(p) = synth_fs::safe_target(&root, &c.path) else { continue };
+            let Ok(p) = synth_fs::safe_target(&root, &c.path) else {
+                continue;
+            };
             if let Ok(data) = synth_fs::read_block(&p, index) {
                 if blake3::hash(&data).as_bytes() == want {
                     return Some(data);
@@ -254,7 +294,12 @@ async fn serve_block(inner: &Arc<Inner>, peer: &DeviceId, share: &ShareId, hash:
     }
 }
 
-pub(crate) async fn request_block(conn: &Arc<dyn Connection>, share: ShareId, hash: [u8; 32], index: u32) -> Result<BlockResponse> {
+pub(crate) async fn request_block(
+    conn: &Arc<dyn Connection>,
+    share: ShareId,
+    hash: [u8; 32],
+    index: u32,
+) -> Result<BlockResponse> {
     let fut = async {
         let (mut w, mut r) = conn.open_bi().await?;
         write_msg(&mut w, &Message::BlockRequest { share, hash, index }).await?;

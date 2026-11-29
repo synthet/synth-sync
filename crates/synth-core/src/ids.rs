@@ -56,7 +56,8 @@ pub struct IdParseError(String);
 
 fn parse_hex<const N: usize>(s: &str) -> Result<[u8; N], IdParseError> {
     let v = hex::decode(s.trim()).map_err(|e| IdParseError(e.to_string()))?;
-    v.try_into().map_err(|_| IdParseError(format!("expected {N} bytes")))
+    v.try_into()
+        .map_err(|_| IdParseError(format!("expected {N} bytes")))
 }
 
 impl FromStr for DeviceId {

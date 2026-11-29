@@ -1,12 +1,12 @@
 //! Filesystem side: walking, hashing, safe path resolution and atomic installation.
 //! Rule tags refer to `specs/sync-semantics.md`.
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use synth_core::path::RESERVED_DIR;
-use synth_core::{EntryKind, FileEntry, RelPath, BLOCK_SIZE};
+use synth_core::{BLOCK_SIZE, EntryKind, FileEntry, RelPath};
 
 /// What a walk observed for one path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +32,10 @@ pub fn mtime_ns(md: &fs::Metadata) -> i64 {
 }
 
 pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn item_from(path: RelPath, md: &fs::Metadata) -> Option<DiskItem> {
@@ -44,41 +47,64 @@ fn item_from(path: RelPath, md: &fs::Metadata) -> Option<DiskItem> {
     } else {
         return None; // symlinks ([S-PA-5]), sockets, devices
     };
-    Some(DiskItem { path, kind, size: if ft.is_file() { md.len() } else { 0 }, mtime_ns: mtime_ns(md) })
+    Some(DiskItem {
+        path,
+        kind,
+        size: if ft.is_file() { md.len() } else { 0 },
+        mtime_ns: mtime_ns(md),
+    })
 }
 
 /// Walk a share root. Never follows symlinks and never enters `.synth` ([S-CT-6], [S-PA-5]).
 pub fn walk(root: &Path) -> Result<(Vec<DiskItem>, Vec<Skipped>)> {
     let mut items = Vec::new();
     let mut skipped = Vec::new();
-    let it = walkdir::WalkDir::new(root).follow_links(false).min_depth(1).into_iter();
+    let it = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter();
     let it = it.filter_entry(|e| !(e.depth() == 1 && e.file_name() == RESERVED_DIR));
     for ent in it {
         let ent = match ent {
             Ok(e) => e,
             Err(err) => {
-                skipped.push(Skipped { path: err.path().map(Path::to_path_buf).unwrap_or_default(), reason: err.to_string() });
+                skipped.push(Skipped {
+                    path: err.path().map(Path::to_path_buf).unwrap_or_default(),
+                    reason: err.to_string(),
+                });
                 continue;
             }
         };
-        let rel = ent.path().strip_prefix(root).expect("walkdir yields children of root");
+        let rel = ent
+            .path()
+            .strip_prefix(root)
+            .expect("walkdir yields children of root");
         let rel = match RelPath::from_fs_relative(rel) {
             Ok(r) => r,
             Err(e) => {
-                skipped.push(Skipped { path: ent.path().to_path_buf(), reason: e.to_string() });
+                skipped.push(Skipped {
+                    path: ent.path().to_path_buf(),
+                    reason: e.to_string(),
+                });
                 continue;
             }
         };
         let md = match fs::symlink_metadata(ent.path()) {
             Ok(m) => m,
             Err(e) => {
-                skipped.push(Skipped { path: ent.path().to_path_buf(), reason: e.to_string() });
+                skipped.push(Skipped {
+                    path: ent.path().to_path_buf(),
+                    reason: e.to_string(),
+                });
                 continue;
             }
         };
         match item_from(rel, &md) {
             Some(i) => items.push(i),
-            None => skipped.push(Skipped { path: ent.path().to_path_buf(), reason: "not a regular file or directory".into() }),
+            None => skipped.push(Skipped {
+                path: ent.path().to_path_buf(),
+                reason: "not a regular file or directory".into(),
+            }),
         }
     }
     Ok((items, skipped))
@@ -131,7 +157,9 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> Result<usize> {
 /// Resolve `p` under `root`, refusing any existing ancestor that is not a real directory
 /// ([S-PA-2]). Residual check-then-use race documented in the spec.
 pub fn safe_target(root: &Path, p: &RelPath) -> Result<PathBuf> {
-    let target = p.to_fs_path(root).map_err(|e| anyhow!("unrepresentable path {p}: {e}"))?;
+    let target = p
+        .to_fs_path(root)
+        .map_err(|e| anyhow!("unrepresentable path {p}: {e}"))?;
     let mut cur = root.to_path_buf();
     let comps: Vec<&str> = p.components().collect();
     for c in &comps[..comps.len() - 1] {
@@ -144,9 +172,10 @@ pub fn safe_target(root: &Path, p: &RelPath) -> Result<PathBuf> {
         }
     }
     if let Ok(md) = fs::symlink_metadata(&target)
-        && md.file_type().is_symlink() {
-            bail!("refusing to touch symlink {}", target.display());
-        }
+        && md.file_type().is_symlink()
+    {
+        bail!("refusing to touch symlink {}", target.display());
+    }
     Ok(target)
 }
 
@@ -182,7 +211,9 @@ pub fn disk_collision(root: &Path, p: &RelPath) -> Result<Option<String>> {
         let ent = ent?;
         let name = ent.file_name();
         let Some(name) = name.to_str() else { continue };
-        let nfc = RelPath::parse(name).map(|r| r.as_str().to_string()).unwrap_or_default();
+        let nfc = RelPath::parse(name)
+            .map(|r| r.as_str().to_string())
+            .unwrap_or_default();
         if nfc != want && nfc.to_lowercase() == key {
             return Ok(Some(name.to_string()));
         }
@@ -217,9 +248,9 @@ pub fn ensure_parents(root: &Path, p: &RelPath) -> Result<()> {
             match fs::symlink_metadata(&fsp) {
                 Ok(md) if md.is_dir() => {}
                 Ok(_) => bail!("{} exists and is not a directory", fsp.display()),
-                Err(_) => fs::create_dir(&fsp).or_else(|e| {
-                    if fsp.is_dir() { Ok(()) } else { Err(e) }
-                })?,
+                Err(_) => {
+                    fs::create_dir(&fsp).or_else(|e| if fsp.is_dir() { Ok(()) } else { Err(e) })?
+                }
             }
             acc = Some(next);
         }
@@ -241,9 +272,10 @@ pub fn install_file(root: &Path, p: &RelPath, staged: &Path, mtime_ns: i64) -> R
     );
     filetime::set_file_mtime(staged, ft)?;
     if let Ok(md) = fs::symlink_metadata(&target)
-        && md.is_dir() {
-            bail!("{} is a directory", target.display());
-        }
+        && md.is_dir()
+    {
+        bail!("{} is a directory", target.display());
+    }
     fs::rename(staged, &target).with_context(|| format!("rename onto {}", target.display()))?;
     if let Some(parent) = target.parent() {
         sync_dir(parent);
@@ -313,7 +345,11 @@ pub fn rename_within(root: &Path, from: &RelPath, to: &RelPath) -> Result<()> {
 /// Write `data` at block `index` of a staged file.
 pub fn write_block(staged: &Path, index: u32, data: &[u8]) -> Result<()> {
     use std::io::{Seek, SeekFrom};
-    let mut f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(staged)?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(staged)?;
     f.seek(SeekFrom::Start(index as u64 * BLOCK_SIZE))?;
     f.write_all(data)?;
     Ok(())
@@ -334,7 +370,11 @@ pub fn read_block(path: &Path, index: u32) -> Result<Vec<u8>> {
 pub fn verified_blocks(path: &Path, want: &[[u8; 32]]) -> Vec<bool> {
     want.iter()
         .enumerate()
-        .map(|(i, h)| read_block(path, i as u32).map(|b| blake3::hash(&b).as_bytes() == h).unwrap_or(false))
+        .map(|(i, h)| {
+            read_block(path, i as u32)
+                .map(|b| blake3::hash(&b).as_bytes() == h)
+                .unwrap_or(false)
+        })
         .collect()
 }
 
@@ -351,13 +391,18 @@ mod tests {
     fn hash_blocks() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("f");
-        let data: Vec<u8> = (0..(BLOCK_SIZE as usize * 2 + 10)).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..(BLOCK_SIZE as usize * 2 + 10))
+            .map(|i| (i % 251) as u8)
+            .collect();
         fs::write(&p, &data).unwrap();
         let (size, h, blocks) = hash_file(&p).unwrap();
         assert_eq!(size, data.len() as u64);
         assert_eq!(&h, blake3::hash(&data).as_bytes());
         assert_eq!(blocks.len(), 3);
-        assert_eq!(&blocks[2], blake3::hash(&data[BLOCK_SIZE as usize * 2..]).as_bytes());
+        assert_eq!(
+            &blocks[2],
+            blake3::hash(&data[BLOCK_SIZE as usize * 2..]).as_bytes()
+        );
         let empty = d.path().join("e");
         fs::write(&empty, b"").unwrap();
         assert_eq!(hash_file(&empty).unwrap().2.len(), 0);
@@ -412,15 +457,25 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         fs::create_dir(d.path().join("Photos")).unwrap();
         fs::write(d.path().join("Photos/IMG_001.NEF"), b"x").unwrap();
-        assert_eq!(disk_collision(d.path(), &rp("Photos/img_001.nef")).unwrap().as_deref(), Some("IMG_001.NEF"));
-        assert_eq!(disk_collision(d.path(), &rp("Photos/IMG_001.NEF")).unwrap(), None);
+        assert_eq!(
+            disk_collision(d.path(), &rp("Photos/img_001.nef"))
+                .unwrap()
+                .as_deref(),
+            Some("IMG_001.NEF")
+        );
+        assert_eq!(
+            disk_collision(d.path(), &rp("Photos/IMG_001.NEF")).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn blocks_roundtrip_and_verify() {
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("src");
-        let data: Vec<u8> = (0..(BLOCK_SIZE as usize + 5)).map(|i| (i % 7) as u8).collect();
+        let data: Vec<u8> = (0..(BLOCK_SIZE as usize + 5))
+            .map(|i| (i % 7) as u8)
+            .collect();
         fs::write(&src, &data).unwrap();
         let (_, _, blocks) = hash_file(&src).unwrap();
         let dst = d.path().join("dst");

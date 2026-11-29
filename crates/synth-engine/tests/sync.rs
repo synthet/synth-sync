@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use synth_core::protocol::{self, Message, PROTOCOL_VERSION};
-use synth_core::{DeviceId, EntryKind, FileEntry, RelPath, ShareId, VersionVector, BLOCK_SIZE};
+use synth_core::{BLOCK_SIZE, DeviceId, EntryKind, FileEntry, RelPath, ShareId, VersionVector};
 use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig, Stats};
 use synth_transport::memory::MemoryNetwork;
-use synth_transport::{read_msg, write_msg, write_raw_frame, PeerAddr, Transport};
+use synth_transport::{PeerAddr, Transport, read_msg, write_msg, write_raw_frame};
 
 const SHARE: ShareId = ShareId([42; 16]);
 
@@ -31,16 +31,28 @@ struct Spec {
 
 impl Spec {
     fn rw(n: u8, others: &[u8]) -> Spec {
-        Spec { n, members: others.iter().map(|o| (*o, Role::ReadWrite)).collect(), self_role: Role::ReadWrite, case_insensitive: None }
+        Spec {
+            n,
+            members: others.iter().map(|o| (*o, Role::ReadWrite)).collect(),
+            self_role: Role::ReadWrite,
+            case_insensitive: None,
+        }
     }
 }
 
 impl Harness {
     fn new() -> Self {
-        let _ = tracing_subscriber::fmt().with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        ).with_test_writer().try_init();
-        Harness { net: MemoryNetwork::new(), dir: tempfile::tempdir().unwrap() }
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "warn".into()),
+            )
+            .with_test_writer()
+            .try_init();
+        Harness {
+            net: MemoryNetwork::new(),
+            dir: tempfile::tempdir().unwrap(),
+        }
     }
 
     fn root(&self, n: u8) -> PathBuf {
@@ -55,11 +67,25 @@ impl Harness {
             shares: vec![ShareConfig {
                 id: SHARE,
                 root: self.root(s.n),
-                members: s.members.iter().map(|(m, r)| Member { device: dev(*m), role: *r }).collect(),
+                members: s
+                    .members
+                    .iter()
+                    .map(|(m, r)| Member {
+                        device: dev(*m),
+                        role: *r,
+                    })
+                    .collect(),
                 self_role: s.self_role,
                 case_insensitive: s.case_insensitive,
             }],
-            peers: s.members.iter().map(|(m, _)| PeerAddr { id: dev(*m), addrs: vec![] }).collect(),
+            peers: s
+                .members
+                .iter()
+                .map(|(m, _)| PeerAddr {
+                    id: dev(*m),
+                    addrs: vec![],
+                })
+                .collect(),
             scan_interval: Duration::from_secs(3600),
             dial_interval: Duration::from_millis(50),
             pull_interval: Duration::from_millis(100),
@@ -83,11 +109,19 @@ fn write(root: &Path, rel: &str, data: &[u8]) {
 fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     for e in walkdir(root) {
-        let rel = e.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = e
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         if rel.starts_with(".synth") {
             continue;
         }
-        let v = if e.is_dir() { None } else { Some(std::fs::read(&e).unwrap()) };
+        let v = if e.is_dir() {
+            None
+        } else {
+            Some(std::fs::read(&e).unwrap())
+        };
         out.insert(rel, v);
     }
     out
@@ -97,7 +131,9 @@ fn walkdir(root: &Path) -> Vec<PathBuf> {
     let mut v = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
@@ -127,7 +163,10 @@ async fn scan_all(nodes: &[&Node]) {
 }
 
 fn conflict_copies(t: &BTreeMap<String, Option<Vec<u8>>>) -> Vec<String> {
-    t.keys().filter(|k| k.contains(".sync-conflict-")).cloned().collect()
+    t.keys()
+        .filter(|k| k.contains(".sync-conflict-"))
+        .cloned()
+        .collect()
 }
 
 // [S-RC-*] basic: create, edit, delete propagate both ways; mtimes preserved.
@@ -140,26 +179,51 @@ async fn two_way_sync_and_delete() {
     write(&h.root(1), "photos/2026/IMG_0001.xmp", b"<xmp/>");
     std::fs::create_dir_all(h.root(1).join("empty-dir")).unwrap();
     scan_all(&[&a]).await;
-    wait_until("B receives A's tree", 10, || tree(&h.root(2)) == tree(&h.root(1))).await;
-    let ma = std::fs::metadata(h.root(1).join("photos/2026/IMG_0001.NEF")).unwrap().modified().unwrap();
-    let mb = std::fs::metadata(h.root(2).join("photos/2026/IMG_0001.NEF")).unwrap().modified().unwrap();
+    wait_until("B receives A's tree", 10, || {
+        tree(&h.root(2)) == tree(&h.root(1))
+    })
+    .await;
+    let ma = std::fs::metadata(h.root(1).join("photos/2026/IMG_0001.NEF"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let mb = std::fs::metadata(h.root(2).join("photos/2026/IMG_0001.NEF"))
+        .unwrap()
+        .modified()
+        .unwrap();
     assert_eq!(ma, mb, "mtime preserved");
 
     write(&h.root(2), "photos/2026/IMG_0001.xmp", b"<xmp rating='5'/>");
     scan_all(&[&b]).await;
     wait_until("A receives B's edit", 10, || {
-        std::fs::read(h.root(1).join("photos/2026/IMG_0001.xmp")).ok().as_deref() == Some(&b"<xmp rating='5'/>"[..])
+        std::fs::read(h.root(1).join("photos/2026/IMG_0001.xmp"))
+            .ok()
+            .as_deref()
+            == Some(&b"<xmp rating='5'/>"[..])
     })
     .await;
 
     std::fs::remove_file(h.root(1).join("photos/2026/IMG_0001.NEF")).unwrap();
     std::fs::remove_dir(h.root(1).join("empty-dir")).unwrap();
     scan_all(&[&a]).await;
-    wait_until("delete propagates", 10, || tree(&h.root(2)) == tree(&h.root(1))).await;
+    wait_until("delete propagates", 10, || {
+        tree(&h.root(2)) == tree(&h.root(1))
+    })
+    .await;
     assert!(!h.root(2).join("photos/2026/IMG_0001.NEF").exists());
-    assert!(b.entry(&SHARE, "photos/2026/IMG_0001.NEF").unwrap().unwrap().deleted, "[S-TB-1] tombstone kept");
+    assert!(
+        b.entry(&SHARE, "photos/2026/IMG_0001.NEF")
+            .unwrap()
+            .unwrap()
+            .deleted,
+        "[S-TB-1] tombstone kept"
+    );
     assert!(conflict_copies(&tree(&h.root(1))).is_empty());
-    assert_eq!(a.connected_peers().len(), 1, "[S-IX-4] exactly one connection");
+    assert_eq!(
+        a.connected_peers().len(),
+        1,
+        "[S-IX-4] exactly one connection"
+    );
 }
 
 // [S-IX-3] A -> B -> C without A and C ever connecting.
@@ -172,10 +236,16 @@ async fn multi_hop_propagation() {
     let c = h.start(Spec::rw(3, &[1, 2])).await;
     write(&h.root(1), "a.txt", b"from a");
     scan_all(&[&a]).await;
-    wait_until("C receives via B", 10, || tree(&h.root(3)) == tree(&h.root(1))).await;
+    wait_until("C receives via B", 10, || {
+        tree(&h.root(3)) == tree(&h.root(1))
+    })
+    .await;
     write(&h.root(3), "c.txt", b"from c");
     scan_all(&[&c]).await;
-    wait_until("A receives via B", 10, || tree(&h.root(1)) == tree(&h.root(3))).await;
+    wait_until("A receives via B", 10, || {
+        tree(&h.root(1)) == tree(&h.root(3))
+    })
+    .await;
     assert!(a.connected_peers().iter().all(|(p, _)| *p != dev(3)));
     let _ = b;
 }
@@ -212,16 +282,39 @@ async fn concurrent_edits_preserve_both() {
     .await;
     if ok.is_err() {
         let show = |t: &BTreeMap<String, Option<Vec<u8>>>| -> Vec<(String, String)> {
-            t.iter().map(|(k, v)| (k.clone(), v.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default())).collect()
+            t.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_ref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect()
         };
-        panic!("not converged:\nA={:?}\nB={:?}\nA idx={:#?}\nB idx={:#?}\nA blocked={:?} B blocked={:?}",
-            show(&last.0), show(&last.1), a.entries(&SHARE).unwrap(), b.entries(&SHARE).unwrap(),
-            a.blocked(&SHARE).unwrap(), b.blocked(&SHARE).unwrap());
+        panic!(
+            "not converged:\nA={:?}\nB={:?}\nA idx={:#?}\nB idx={:#?}\nA blocked={:?} B blocked={:?}",
+            show(&last.0),
+            show(&last.1),
+            a.entries(&SHARE).unwrap(),
+            b.entries(&SHARE).unwrap(),
+            a.blocked(&SHARE).unwrap(),
+            b.blocked(&SHARE).unwrap()
+        );
     }
     let t = tree(&h.root(1));
-    assert_eq!(t["doc.txt"].as_deref(), Some(&b"edited on B (later mtime)"[..]), "later mtime wins");
+    assert_eq!(
+        t["doc.txt"].as_deref(),
+        Some(&b"edited on B (later mtime)"[..]),
+        "later mtime wins"
+    );
     let copy = &conflict_copies(&t)[0];
-    assert_eq!(t[copy].as_deref(), Some(&b"edited on A"[..]), "loser preserved");
+    assert_eq!(
+        t[copy].as_deref(),
+        Some(&b"edited on A"[..]),
+        "loser preserved"
+    );
     assert!(Stats::get(&a.stats().conflicts) + Stats::get(&b.stats().conflicts) >= 1);
     // Converged indexes are identical too (same merged vector on both).
     let ea = a.entry(&SHARE, "doc.txt").unwrap().unwrap();
@@ -244,7 +337,8 @@ async fn edit_beats_concurrent_delete() {
     scan_all(&[&a, &b]).await;
     h.net.set_link(dev(1), dev(2), true);
     wait_until("edit survives", 10, || {
-        tree(&h.root(2)).get("keep.txt") == Some(&Some(b"v2 from A".to_vec())) && tree(&h.root(1)) == tree(&h.root(2))
+        tree(&h.root(2)).get("keep.txt") == Some(&Some(b"v2 from A".to_vec()))
+            && tree(&h.root(1)) == tree(&h.root(2))
     })
     .await;
 }
@@ -258,7 +352,10 @@ async fn no_resurrection_after_offline() {
     let c = h.start(Spec::rw(3, &[1, 2])).await;
     write(&h.root(1), "old.txt", b"old");
     scan_all(&[&a]).await;
-    wait_until("all have it", 10, || h.root(3).join("old.txt").exists() && h.root(2).join("old.txt").exists()).await;
+    wait_until("all have it", 10, || {
+        h.root(3).join("old.txt").exists() && h.root(2).join("old.txt").exists()
+    })
+    .await;
     h.net.isolate(dev(3), &[dev(1), dev(2)]);
     std::fs::remove_file(h.root(1).join("old.txt")).unwrap();
     scan_all(&[&a]).await;
@@ -266,14 +363,19 @@ async fn no_resurrection_after_offline() {
     h.net.set_link(dev(1), dev(2), false); // A gone too: only B can tell C
     h.net.set_link(dev(2), dev(3), true);
     scan_all(&[&c]).await; // C still has its old copy on disk and in its index
-    wait_until("C deletes instead of resurrecting", 10, || !h.root(3).join("old.txt").exists()).await;
+    wait_until("C deletes instead of resurrecting", 10, || {
+        !h.root(3).join("old.txt").exists()
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!h.root(2).join("old.txt").exists(), "not resurrected on B");
     let _ = (b, c);
 }
 
 fn big(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| (((i as u64 * 2654435761) >> 13) as u8) ^ seed).collect()
+    (0..len)
+        .map(|i| (((i as u64 * 2654435761) >> 13) as u8) ^ seed)
+        .collect()
 }
 
 // [S-CT-4] small edit to a large file transfers only the changed block;
@@ -292,8 +394,15 @@ async fn block_level_transfer_and_resume() {
     let staged = synth_fs::part_path(&h.root(2), &e.hash).unwrap();
     std::fs::write(&staged, &data[..5 * BLOCK_SIZE as usize]).unwrap();
     let b = h.start(Spec::rw(2, &[1])).await;
-    wait_until("B has file", 15, || std::fs::read(h.root(2).join("video.mov")).ok().as_deref() == Some(&data[..])).await;
-    assert_eq!(Stats::get(&b.stats().blocks_fetched), 3, "only the 3 missing blocks fetched");
+    wait_until("B has file", 15, || {
+        std::fs::read(h.root(2).join("video.mov")).ok().as_deref() == Some(&data[..])
+    })
+    .await;
+    assert_eq!(
+        Stats::get(&b.stats().blocks_fetched),
+        3,
+        "only the 3 missing blocks fetched"
+    );
     assert!(!staged.exists(), "staging cleaned by atomic rename");
 
     // Edit one block in the middle on A.
@@ -301,16 +410,30 @@ async fn block_level_transfer_and_resume() {
     edited[3 * BLOCK_SIZE as usize + 100] ^= 0xFF;
     write(&h.root(1), "video.mov", &edited);
     scan_all(&[&a]).await;
-    wait_until("B has edit", 15, || std::fs::read(h.root(2).join("video.mov")).ok().as_deref() == Some(&edited[..])).await;
-    assert_eq!(Stats::get(&b.stats().blocks_fetched), 4, "one more block fetched");
-    assert!(Stats::get(&b.stats().blocks_reused) >= 7, "unchanged blocks reused locally");
+    wait_until("B has edit", 15, || {
+        std::fs::read(h.root(2).join("video.mov")).ok().as_deref() == Some(&edited[..])
+    })
+    .await;
+    assert_eq!(
+        Stats::get(&b.stats().blocks_fetched),
+        4,
+        "one more block fetched"
+    );
+    assert!(
+        Stats::get(&b.stats().blocks_reused) >= 7,
+        "unchanged blocks reused locally"
+    );
 
     // Restart B: no retransmission, file intact.
     b.shutdown().await;
     let b2 = h.start(Spec::rw(2, &[1])).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(std::fs::read(h.root(2).join("video.mov")).unwrap(), edited);
-    assert_eq!(Stats::get(&b2.stats().blocks_fetched), 0, "nothing re-fetched after restart");
+    assert_eq!(
+        Stats::get(&b2.stats().blocks_fetched),
+        0,
+        "nothing re-fetched after restart"
+    );
 }
 
 // [S-PA-6] a rename is satisfied from local data, not the network.
@@ -327,16 +450,37 @@ async fn rename_reuses_local_content() {
     std::fs::create_dir_all(h.root(1).join("b")).unwrap();
     std::fs::rename(h.root(1).join("a/raw.nef"), h.root(1).join("b/raw.nef")).unwrap();
     scan_all(&[&a]).await;
-    wait_until("rename applied", 15, || tree(&h.root(2)) == tree(&h.root(1))).await;
-    assert_eq!(Stats::get(&b.stats().blocks_fetched), before, "no blocks over the network");
+    wait_until("rename applied", 15, || {
+        tree(&h.root(2)) == tree(&h.root(1))
+    })
+    .await;
+    assert_eq!(
+        Stats::get(&b.stats().blocks_fetched),
+        before,
+        "no blocks over the network"
+    );
 }
 
 // [S-AC-6] [S-AC-7] honest receive-only device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn receive_only_device() {
     let h = Harness::new();
-    let a = h.start(Spec { n: 1, members: vec![(2, Role::ReadOnly)], self_role: Role::ReadWrite, case_insensitive: None }).await;
-    let b = h.start(Spec { n: 2, members: vec![(1, Role::ReadWrite)], self_role: Role::ReadOnly, case_insensitive: None }).await;
+    let a = h
+        .start(Spec {
+            n: 1,
+            members: vec![(2, Role::ReadOnly)],
+            self_role: Role::ReadWrite,
+            case_insensitive: None,
+        })
+        .await;
+    let b = h
+        .start(Spec {
+            n: 2,
+            members: vec![(1, Role::ReadWrite)],
+            self_role: Role::ReadOnly,
+            case_insensitive: None,
+        })
+        .await;
     write(&h.root(1), "f.txt", b"master");
     scan_all(&[&a]).await;
     wait_until("B receives", 10, || tree(&h.root(2)) == tree(&h.root(1))).await;
@@ -351,11 +495,17 @@ async fn receive_only_device() {
     std::thread::sleep(Duration::from_millis(20));
     write(&h.root(1), "f.txt", b"master v2");
     scan_all(&[&a]).await;
-    wait_until("B takes A's update, keeps its edit as conflict copy", 10, || {
-        let t = tree(&h.root(2));
-        t.get("f.txt") == Some(&Some(b"master v2".to_vec()))
-            && conflict_copies(&t).iter().any(|c| t[c].as_deref() == Some(&b"local edit on read-only"[..]))
-    })
+    wait_until(
+        "B takes A's update, keeps its edit as conflict copy",
+        10,
+        || {
+            let t = tree(&h.root(2));
+            t.get("f.txt") == Some(&Some(b"master v2".to_vec()))
+                && conflict_copies(&t)
+                    .iter()
+                    .any(|c| t[c].as_deref() == Some(&b"local edit on read-only"[..]))
+        },
+    )
     .await;
 }
 
@@ -363,7 +513,14 @@ async fn receive_only_device() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_only_enforced_by_receiver() {
     let h = Harness::new();
-    let a = h.start(Spec { n: 1, members: vec![(2, Role::ReadOnly)], self_role: Role::ReadWrite, case_insensitive: None }).await;
+    let a = h
+        .start(Spec {
+            n: 1,
+            members: vec![(2, Role::ReadOnly)],
+            self_role: Role::ReadWrite,
+            case_insensitive: None,
+        })
+        .await;
     let b = h.start(Spec::rw(2, &[1])).await; // "malicious": thinks it is read-write
     write(&h.root(1), "f.txt", b"master");
     scan_all(&[&a]).await;
@@ -371,7 +528,10 @@ async fn read_only_enforced_by_receiver() {
     write(&h.root(2), "f.txt", b"tampered");
     write(&h.root(2), "injected.txt", b"x");
     scan_all(&[&b]).await;
-    wait_until("A saw and ignored B's entries", 10, || Stats::get(&a.stats().ignored_readonly) >= 2).await;
+    wait_until("A saw and ignored B's entries", 10, || {
+        Stats::get(&a.stats().ignored_readonly) >= 2
+    })
+    .await;
     assert_eq!(std::fs::read(h.root(1).join("f.txt")).unwrap(), b"master");
     assert!(!h.root(1).join("injected.txt").exists());
 }
@@ -385,7 +545,10 @@ async fn unauthorized_device_gets_nothing() {
     scan_all(&[&a]).await;
     // Device 9 claims membership of the share and knows A's address.
     let c = h.start(Spec::rw(9, &[1])).await;
-    wait_until("A rejected device 9", 10, || Stats::get(&a.stats().rejected_connections) >= 1).await;
+    wait_until("A rejected device 9", 10, || {
+        Stats::get(&a.stats().rejected_connections) >= 1
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(tree(&h.root(9)).is_empty());
     assert!(c.entries(&SHARE).unwrap().is_empty());
@@ -406,8 +569,15 @@ fn index_with_raw_path(bad: &str) -> Vec<u8> {
         blocks: vec![[1; 32]],
         modified_by: dev(5),
     };
-    let mut b = protocol::encode(&Message::Index { share: SHARE, entries: vec![e], full: true });
-    let pos = b.windows(placeholder.len()).position(|w| w == placeholder.as_bytes()).unwrap();
+    let mut b = protocol::encode(&Message::Index {
+        share: SHARE,
+        entries: vec![e],
+        full: true,
+    });
+    let pos = b
+        .windows(placeholder.len())
+        .position(|w| w == placeholder.as_bytes())
+        .unwrap();
     b[pos..pos + bad.len()].copy_from_slice(bad.as_bytes());
     b
 }
@@ -420,12 +590,31 @@ async fn malformed_paths_rejected() {
     // A's Hello and sends a crafted Index.
     let rogue = h.net.endpoint(dev(5));
     let a = h.start(Spec::rw(1, &[2, 5])).await;
-    let conn = tokio::time::timeout(Duration::from_secs(5), rogue.accept()).await.unwrap().unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(5), rogue.accept())
+        .await
+        .unwrap()
+        .unwrap();
     let (mut w, mut r) = conn.accept_bi().await.unwrap();
-    assert!(matches!(read_msg(&mut r).await.unwrap(), Some(Message::Hello { .. })));
-    write_msg(&mut w, &Message::Hello { version: PROTOCOL_VERSION, device_name: "rogue".into(), shares: vec![SHARE] }).await.unwrap();
-    write_raw_frame(&mut w, &index_with_raw_path("../escape")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), conn.closed()).await.expect("A closes the connection");
+    assert!(matches!(
+        read_msg(&mut r).await.unwrap(),
+        Some(Message::Hello { .. })
+    ));
+    write_msg(
+        &mut w,
+        &Message::Hello {
+            version: PROTOCOL_VERSION,
+            device_name: "rogue".into(),
+            shares: vec![SHARE],
+        },
+    )
+    .await
+    .unwrap();
+    write_raw_frame(&mut w, &index_with_raw_path("../escape"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("A closes the connection");
     assert!(!h.root(1).parent().unwrap().join("escape").exists());
     assert!(a.entries(&SHARE).unwrap().is_empty());
 
@@ -441,7 +630,14 @@ async fn malformed_paths_rejected() {
 async fn case_collision_blocked() {
     let h = Harness::new();
     let a = h.start(Spec::rw(1, &[2])).await;
-    let b = h.start(Spec { n: 2, members: vec![(1, Role::ReadWrite)], self_role: Role::ReadWrite, case_insensitive: Some(true) }).await;
+    let b = h
+        .start(Spec {
+            n: 2,
+            members: vec![(1, Role::ReadWrite)],
+            self_role: Role::ReadWrite,
+            case_insensitive: Some(true),
+        })
+        .await;
     write(&h.root(1), "Photo.NEF", b"upper");
     write(&h.root(1), "photo.nef", b"lower");
     scan_all(&[&a]).await;

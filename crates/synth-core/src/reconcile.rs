@@ -16,7 +16,10 @@ pub enum Action {
     /// and preserves the loser may write the merged vector ([S-RC-3]). If the winner adopted
     /// it too, the merged vector would dominate the loser's entry on devices that have not
     /// yet seen the conflict, and they would overwrite the losing edit without a copy.
-    Conflict { resolved: FileEntry, loser: FileEntry },
+    Conflict {
+        resolved: FileEntry,
+        loser: FileEntry,
+    },
 }
 
 /// [S-RC-2]: does `a` beat `b`? Total and antisymmetric for distinct entries.
@@ -57,7 +60,10 @@ pub fn reconcile(local: Option<&FileEntry>, remote: &FileEntry) -> Action {
             if local.same_content(remote) {
                 // Metadata (mtime, modified_by) must also converge: pick deterministically.
                 let pick = if beats(local, remote) { local } else { remote };
-                let resolved = FileEntry { version: merged, ..pick.clone() };
+                let resolved = FileEntry {
+                    version: merged,
+                    ..pick.clone()
+                };
                 if &resolved == local {
                     return Action::Nothing;
                 }
@@ -67,7 +73,10 @@ pub fn reconcile(local: Option<&FileEntry>, remote: &FileEntry) -> Action {
                 return Action::Nothing;
             }
             Action::Conflict {
-                resolved: FileEntry { version: merged, ..remote.clone() },
+                resolved: FileEntry {
+                    version: merged,
+                    ..remote.clone()
+                },
                 loser: local.clone(),
             }
         }
@@ -106,7 +115,11 @@ mod tests {
         let base: VersionVector = [(dev(1).short(), 1)].into_iter().collect();
         let edited = entry(1, base.bumped(dev(1).short(), 2), 9, false, 1);
         let deleted = entry(2, base.bumped(dev(2).short(), 2), 0, true, 1_000);
-        assert_eq!(reconcile(Some(&edited), &deleted), Action::Nothing, "edit side keeps its entry");
+        assert_eq!(
+            reconcile(Some(&edited), &deleted),
+            Action::Nothing,
+            "edit side keeps its entry"
+        );
         match reconcile(Some(&deleted), &edited) {
             Action::Conflict { resolved, .. } => assert!(!resolved.deleted),
             a => panic!("{a:?}"),

@@ -2,16 +2,16 @@
 //! no address lookup (no n0 DNS / pkarr), no relays, no port mapping. Peers are dialed by
 //! public key at explicitly configured socket addresses. Optional relays must be
 //! user-supplied URLs (self-hosted `iroh-relay`).
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use iroh::endpoint::{presets, Connection as IrohConnection};
+use iroh::endpoint::{Connection as IrohConnection, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use synth_core::protocol::ALPN;
 use synth_core::DeviceId;
+use synth_core::protocol::ALPN;
 use synth_transport::{Connection, PeerAddr, RecvHalf, SendHalf, Transport};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 #[derive(Clone, Debug, Default)]
 pub struct IrohOptions {
@@ -51,7 +51,10 @@ impl IrohTransport {
             let urls: Vec<RelayUrl> = opts
                 .relays
                 .iter()
-                .map(|u| u.parse::<RelayUrl>().with_context(|| format!("relay url {u}")))
+                .map(|u| {
+                    u.parse::<RelayUrl>()
+                        .with_context(|| format!("relay url {u}"))
+                })
                 .collect::<Result<_>>()?;
             b = b.relay_mode(RelayMode::custom(urls));
         } else {
@@ -75,7 +78,11 @@ impl IrohTransport {
                 });
             }
         });
-        Ok(IrohTransport { ep, incoming: Mutex::new(rx), accept_task })
+        Ok(IrohTransport {
+            ep,
+            incoming: Mutex::new(rx),
+            accept_task,
+        })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -126,7 +133,11 @@ impl Transport for IrohTransport {
         for a in &peer.addrs {
             addr = addr.with_ip_addr(*a);
         }
-        let conn = self.ep.connect(addr, ALPN).await.map_err(|e| anyhow!("connect: {e}"))?;
+        let conn = self
+            .ep
+            .connect(addr, ALPN)
+            .await
+            .map_err(|e| anyhow!("connect: {e}"))?;
         Ok(Arc::new(IrohConn(conn)))
     }
     async fn accept(&self) -> Option<Arc<dyn Connection>> {

@@ -1,12 +1,12 @@
 //! Transport abstraction: authenticated, encrypted, multiplexed connections addressed by
 //! [`DeviceId`]. Implementations: [`memory`] (tests) and `synth-transport-iroh`.
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use synth_core::protocol::{self, Message, MAX_FRAME};
 use synth_core::DeviceId;
+use synth_core::protocol::{self, MAX_FRAME, Message};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod memory;

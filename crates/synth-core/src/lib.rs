@@ -11,8 +11,8 @@ pub mod protocol;
 pub mod reconcile;
 pub mod vv;
 
-pub use entry::{EntryKind, FileEntry, BLOCK_SIZE};
+pub use entry::{BLOCK_SIZE, EntryKind, FileEntry};
 pub use ids::{DeviceId, ShareId, ShortId};
 pub use path::{PathError, RelPath};
-pub use reconcile::{reconcile, Action};
+pub use reconcile::{Action, reconcile};
 pub use vv::{Ordering, VersionVector};

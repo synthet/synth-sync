@@ -22,7 +22,12 @@ pub(crate) async fn scan_loop(inner: Arc<Inner>) {
 
 /// Build the entry a scan would record for `item`, given the current local entry.
 /// Returns `None` if the item is unchanged.
-pub(crate) fn observe(inner: &Inner, root: &std::path::Path, item: &DiskItem, local: Option<&FileEntry>) -> Result<Option<FileEntry>> {
+pub(crate) fn observe(
+    inner: &Inner,
+    root: &std::path::Path,
+    item: &DiskItem,
+    local: Option<&FileEntry>,
+) -> Result<Option<FileEntry>> {
     if let Some(l) = local {
         if !l.deleted && l.kind == item.kind {
             if item.kind == EntryKind::Dir {
@@ -34,7 +39,9 @@ pub(crate) fn observe(inner: &Inner, root: &std::path::Path, item: &DiskItem, lo
         }
     }
     let (size, hash, blocks) = match item.kind {
-        EntryKind::File => synth_fs::hash_file(&item.path.to_fs_path(root).map_err(anyhow::Error::msg)?)?,
+        EntryKind::File => {
+            synth_fs::hash_file(&item.path.to_fs_path(root).map_err(anyhow::Error::msg)?)?
+        }
         EntryKind::Dir => (0, [0; 32], vec![]),
     };
     let base = local.map(|l| l.version.clone()).unwrap_or_default();
@@ -88,7 +95,11 @@ pub(crate) async fn scan_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()
 }
 
 /// Rescan a single path ([S-SM-1]); returns the new local entry.
-pub(crate) fn rescan_path(inner: &Inner, share: &ShareId, path: &RelPath) -> Result<Option<FileEntry>> {
+pub(crate) fn rescan_path(
+    inner: &Inner,
+    share: &ShareId,
+    path: &RelPath,
+) -> Result<Option<FileEntry>> {
     let root = &inner.shares[share].cfg.root;
     let local = inner.store().get(share, path)?;
     match synth_fs::stat(root, path)? {

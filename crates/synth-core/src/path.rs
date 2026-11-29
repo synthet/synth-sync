@@ -125,7 +125,9 @@ impl RelPath {
             if c.ends_with('.') || c.ends_with(' ') {
                 return Some(format!("trailing dot/space in {c:?}"));
             }
-            if c.chars().any(|ch| "<>:\"|?*\\".contains(ch) || (ch as u32) < 32) {
+            if c.chars()
+                .any(|ch| "<>:\"|?*\\".contains(ch) || (ch as u32) < 32)
+            {
                 return Some(format!("forbidden character in {c:?}"));
             }
         }
@@ -134,7 +136,11 @@ impl RelPath {
 
     /// Problems representing this path on the platform we are compiled for.
     pub fn local_platform_problem(&self) -> Option<String> {
-        if cfg!(windows) { self.windows_problem() } else { None }
+        if cfg!(windows) {
+            self.windows_problem()
+        } else {
+            None
+        }
     }
 }
 
@@ -163,10 +169,28 @@ mod tests {
     // [S-PA-1]
     #[test]
     fn rejects_traversal_and_absolute() {
-        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "./a", "a/.", "a\0b", ".synth/tmp/x", ".synth"] {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a//b",
+            "./a",
+            "a/.",
+            "a\0b",
+            ".synth/tmp/x",
+            ".synth",
+        ] {
             assert!(RelPath::parse(bad).is_err(), "accepted {bad:?}");
         }
-        for ok in ["a", "a/b.txt", ".hidden", "a/.synth", "dir/IMG_001.NEF", "a..b"] {
+        for ok in [
+            "a",
+            "a/b.txt",
+            ".hidden",
+            "a/.synth",
+            "dir/IMG_001.NEF",
+            "a..b",
+        ] {
             assert!(RelPath::parse(ok).is_ok(), "rejected {ok:?}");
         }
     }
@@ -194,10 +218,16 @@ mod tests {
     #[test]
     fn windows_names() {
         for bad in ["CON", "dir/aux.txt", "a.", "b ", "x:y", "q?", "back\\slash"] {
-            assert!(RelPath::parse(bad).unwrap().windows_problem().is_some(), "{bad}");
+            assert!(
+                RelPath::parse(bad).unwrap().windows_problem().is_some(),
+                "{bad}"
+            );
         }
         for ok in ["CONSOLE.txt", "normal.nef", "dir/sub"] {
-            assert!(RelPath::parse(ok).unwrap().windows_problem().is_none(), "{ok}");
+            assert!(
+                RelPath::parse(ok).unwrap().windows_problem().is_none(),
+                "{ok}"
+            );
         }
     }
 
@@ -208,6 +238,9 @@ mod tests {
         assert_eq!(p.file_name(), "c.txt");
         assert_eq!(p.parent().unwrap().as_str(), "a/b");
         assert_eq!(p.with_file_name("d").unwrap().as_str(), "a/b/d");
-        assert_eq!(p.to_fs_path(Path::new("/r")).unwrap(), PathBuf::from("/r/a/b/c.txt"));
+        assert_eq!(
+            p.to_fs_path(Path::new("/r")).unwrap(),
+            PathBuf::from("/r/a/b/c.txt")
+        );
     }
 }

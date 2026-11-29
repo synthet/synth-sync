@@ -12,7 +12,7 @@ use std::time::Duration;
 use synth_core::{DeviceId, FileEntry, RelPath, ShareId};
 use synth_store::Store;
 use synth_transport::{Connection, PeerAddr, Transport};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
 mod net;
@@ -132,7 +132,13 @@ impl Inner {
     }
 
     fn role_of(&self, share: &ShareId, peer: &DeviceId) -> Option<Role> {
-        self.shares.get(share)?.cfg.members.iter().find(|m| &m.device == peer).map(|m| m.role)
+        self.shares
+            .get(share)?
+            .cfg
+            .members
+            .iter()
+            .find(|m| &m.device == peer)
+            .map(|m| m.role)
     }
 
     fn shares_with(&self, peer: &DeviceId) -> Vec<ShareId> {
@@ -179,10 +185,20 @@ impl Node {
         // Re-evaluate every remote row after restart: retries anything left half done.
         let mut shares = HashMap::new();
         for s in &cfg.shares {
-            std::fs::create_dir_all(&s.root).with_context(|| format!("create {}", s.root.display()))?;
+            std::fs::create_dir_all(&s.root)
+                .with_context(|| format!("create {}", s.root.display()))?;
             store.mark_all_remote_dirty(&s.id)?;
-            let ci = s.case_insensitive.unwrap_or_else(|| probe_case_insensitive(&s.root));
-            shares.insert(s.id, ShareRt { cfg: s.clone(), lock: tokio::sync::Mutex::new(()), case_insensitive: ci });
+            let ci = s
+                .case_insensitive
+                .unwrap_or_else(|| probe_case_insensitive(&s.root));
+            shares.insert(
+                s.id,
+                ShareRt {
+                    cfg: s.clone(),
+                    lock: tokio::sync::Mutex::new(()),
+                    case_insensitive: ci,
+                },
+            );
         }
         let seq = store.max_seq()?;
         let inner = Arc::new(Inner {
@@ -262,7 +278,14 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
-        let conns: Vec<_> = self.0.conns.lock().unwrap().drain().map(|(_, h)| h.conn).collect();
+        let conns: Vec<_> = self
+            .0
+            .conns
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, h)| h.conn)
+            .collect();
         for c in conns {
             c.close();
         }
