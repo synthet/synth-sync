@@ -94,7 +94,8 @@ file with matching hash, edits in about 10 s (the scan interval).*
 
 ### Phase 2: operations (blocks cutover)
 
-- **P2.1 Autostart.** `synth-sync service install` registers a per-user Scheduled Task (at
+- **P2.1 Autostart.** *(Done 2026-11-29 as the `synth-sync-tray` app plus `synth-sync autostart`,
+  following the owner's other tray tools.)* `synth-sync service install` registers a per-user Scheduled Task (at
   logon, restart on failure, no window) rather than a Windows service. The task runs as the
   user who owns the share, so file ACLs and profile paths behave as they do for Resilio. Add
   `--log-file` with size-based rotation.

@@ -27,6 +27,11 @@ configure. There is no discovery service, no relays (unless you add your own) an
 - Scan safety: a missing or unmounted share folder, an unreadable directory or a locked file
   is never mistaken for a deletion ([S-SM-4], [S-SM-5]).
 - Ignore patterns with defaults for OS clutter and Resilio leftovers (`synth-sync share ignore`).
+- Versions area: files that sync deletes or replaces are kept in `.synth/versions/` for 30 days.
+- Mass-deletion guard: a peer that would delete most of a share is held until
+  `synth-sync share accept-deletes`.
+- `secret.key` is owner-only (Windows ACL / Unix 0600); the daemon refuses a readable key.
+- Windows tray app (`synth-sync-tray`) that runs the node, with start at logon.
 
 ## Layout
 
@@ -41,7 +46,7 @@ configure. There is no discovery service, no relays (unless you add your own) an
 | `crates/synth-transport` | `Transport` trait + in-memory test transport |
 | `crates/synth-engine` | The node: scan, index exchange, pull, serve |
 | `crates/synth-transport-iroh` | Iroh transport (no discovery, no relays by default) |
-| `crates/synth-cli` | `synth-sync` binary |
+| `crates/synth-cli` | `synth-sync` CLI and `synth-sync-tray` (Windows tray app) |
 | `benchmarks/transport-bench` | Standalone Iroh vs libp2p loopback benchmark |
 | `scripts/` | End-to-end, strace analysis and license inventory scripts |
 
@@ -78,6 +83,24 @@ Run the daemon on both devices:
 ./target/release/synth-sync --home ~/.synth-a daemon --status-every 10
 ```
 
+## Tray app (Windows)
+
+`synth-sync-tray --home <home>` runs the node with a notification-area icon instead of a
+console. Its colour shows the state: green up to date, grey waiting for peers, amber some paths
+need attention, red not syncing a share (folder missing, deletions held, or the node could not
+start). The menu lists each share, opens share folders and the log (`<home>/synth-sync.log`),
+syncs now, toggles **Start at logon**, and quits. One process per home: the tray and
+`synth-sync daemon` refuse to run for a home the other already runs.
+
+```bash
+synth-sync --home <home> autostart install --start   # per-user logon task, no admin needed
+synth-sync --home <home> autostart status
+synth-sync --home <home> autostart uninstall
+```
+
+Windows 11 puts new tray icons in the overflow (^) at first; drag it onto the taskbar to keep it
+visible.
+
 ## Tests
 
 ```bash
@@ -97,8 +120,7 @@ internet and fails if any non-loopback destination is contacted.
 - Full index resend on every connect; no persisted per-peer acknowledgements.
 - Tombstones are never garbage-collected.
 - Blocks are fetched one request at a time (about 1.1 Gbit/s on loopback; see scorecard).
-- No filesystem watcher yet (periodic scan only), no GUI, no local API, no version history.
-- No background service or autostart; `secret.key` gets no restrictive ACL on Windows.
+- No filesystem watcher yet (periodic scan only, 10 s by default), no local API.
 - The symlink-safety check is check-then-use (spec [S-PA-2] lists the `openat2` follow-up).
 
 ## License

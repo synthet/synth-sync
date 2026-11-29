@@ -1,17 +1,16 @@
 //! `synth-sync` command-line interface (Phase 1 spike).
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 use synth_core::{DeviceId, ShareId};
-use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig};
-use synth_transport::{PeerAddr, Transport};
-use synth_transport_iroh::{IrohOptions, IrohTransport, device_id_for, generate_secret};
+use synth_engine::{Member, Role, ShareConfig};
+use synth_transport::PeerAddr;
+use synth_transport_iroh::{device_id_for, generate_secret};
 
-mod keyacl;
+use synth_cli::config::{FileConfig, abs, default_scan, home_dir, load, save};
+use synth_cli::{instance, keyacl, run};
 
 #[derive(Parser)]
 #[command(
@@ -25,7 +24,7 @@ struct Cli {
         long,
         global = true,
         env = "SYNTH_HOME",
-        default_value = "~/.synth-sync"
+        default_value = synth_cli::config::DEFAULT_HOME
     )]
     home: String,
     #[command(subcommand)]
@@ -50,6 +49,9 @@ enum Cmd {
     Peer(PeerCmd),
     #[command(subcommand)]
     Key(KeyCmd),
+    /// Start the tray app (which runs the sync node) at logon (Windows).
+    #[command(subcommand)]
+    Autostart(AutostartCmd),
     /// Configure a user-operated relay (self-hosted iroh-relay URL).
     RelayAdd { url: String },
     /// Run the sync daemon in the foreground.
@@ -94,6 +96,21 @@ enum ShareCmd {
 }
 
 #[derive(Subcommand)]
+enum AutostartCmd {
+    /// Register a per-user logon task for synth-sync-tray (no admin rights needed).
+    Install {
+        /// The tray executable; defaults to synth-sync-tray next to this program.
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        /// Also start it now.
+        #[arg(long)]
+        start: bool,
+    },
+    Uninstall,
+    Status,
+}
+
+#[derive(Subcommand)]
 enum KeyCmd {
     /// Restrict secret.key to this user (Windows: plus SYSTEM and Administrators).
     Protect,
@@ -127,74 +144,6 @@ impl From<RoleArg> for Role {
             RoleArg::Ro => Role::ReadOnly,
         }
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct FileConfig {
-    name: String,
-    device_id: DeviceId,
-    listen: Vec<SocketAddr>,
-    #[serde(default)]
-    relays: Vec<String>,
-    shares: Vec<ShareConfig>,
-    peers: Vec<PeerAddr>,
-    #[serde(default = "default_scan")]
-    scan_interval_secs: f64,
-}
-fn default_scan() -> f64 {
-    10.0
-}
-
-fn home_dir(s: &str) -> PathBuf {
-    // Windows has no HOME unless a POSIX shell set one; USERPROFILE is the equivalent.
-    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
-        && let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        return PathBuf::from(h).join(rest);
-    }
-    PathBuf::from(s)
-}
-
-/// `canonicalize` on Windows returns verbatim paths (`\\?\D:\x`, `\\?\UNC\srv\x`). They work,
-/// but they are surprising in config and logs, so store the ordinary spelling when it is
-/// equivalent: a drive or UNC path whose components need no verbatim escape.
-fn plain_path(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = s.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1) == Some(&b':')
-        && rest.len() < 260
-    {
-        return PathBuf::from(rest);
-    }
-    p
-}
-
-fn load(home: &Path) -> Result<FileConfig> {
-    let p = home.join("config.json");
-    let s = std::fs::read_to_string(&p)
-        .with_context(|| format!("read {} (run `synth-sync init`)", p.display()))?;
-    Ok(serde_json::from_str(&s)?)
-}
-
-fn save(home: &Path, c: &FileConfig) -> Result<()> {
-    let tmp = home.join("config.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(c)?)?;
-    std::fs::rename(tmp, home.join("config.json"))?;
-    Ok(())
-}
-
-fn load_secret(home: &Path) -> Result<[u8; 32]> {
-    let s = std::fs::read_to_string(home.join("secret.key"))?;
-    let v = hex::decode(s.trim())?;
-    v.try_into().map_err(|_| anyhow::anyhow!("bad secret.key"))
-}
-
-fn abs(p: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(p)?;
-    Ok(plain_path(std::fs::canonicalize(p)?))
 }
 
 #[tokio::main]
@@ -234,6 +183,20 @@ async fn main() -> Result<()> {
             println!("{id}");
         }
         Cmd::Id => println!("{}", load(&home)?.device_id),
+        Cmd::Autostart(AutostartCmd::Install { exe, start }) => {
+            println!(
+                "installed {}",
+                synth_cli::logon::install(&home, exe, start)?
+            );
+        }
+        Cmd::Autostart(AutostartCmd::Uninstall) => {
+            println!("removed {}", synth_cli::logon::uninstall(&home)?);
+        }
+        Cmd::Autostart(AutostartCmd::Status) => {
+            let name = synth_cli::logon::task_name(&home);
+            let on = synth_cli::logon::is_installed(&home);
+            println!("{name}: {}", if on { "installed" } else { "not installed" });
+        }
         Cmd::Key(KeyCmd::Protect) => {
             let key = home.join("secret.key");
             keyacl::restrict(&key)?;
@@ -362,38 +325,13 @@ async fn main() -> Result<()> {
 }
 
 async fn daemon(home: &Path, status_every: u64) -> Result<()> {
-    let c = load(home)?;
-    keyacl::verify(&home.join("secret.key"))?;
-    let secret = load_secret(home)?;
-    if device_id_for(&secret) != c.device_id {
-        bail!("secret.key does not match config device_id");
-    }
-    let transport = Arc::new(
-        IrohTransport::bind(
-            secret,
-            IrohOptions {
-                bind: c.listen.clone(),
-                relays: c.relays.clone(),
-            },
-        )
-        .await?,
-    );
-    let policy = if c.relays.is_empty() {
-        "private: no discovery, no relays, direct addresses only".to_string()
-    } else {
-        format!("private + user relays {:?}: no discovery", c.relays)
+    let Some(_instance) = instance::acquire(home)? else {
+        bail!(
+            "synth-sync is already running for {} (daemon or tray)",
+            home.display()
+        );
     };
-    tracing::info!(device = %c.device_id, listen = ?transport.local_addrs(), %policy, "starting");
-    let cfg = NodeConfig {
-        name: c.name.clone(),
-        db_path: home.join("index.db"),
-        shares: c.shares.clone(),
-        peers: c.peers.clone(),
-        scan_interval: Duration::from_secs_f64(c.scan_interval_secs),
-        dial_interval: Duration::from_secs(2),
-        pull_interval: Duration::from_secs(2),
-    };
-    let node = Node::start(cfg, transport).await?;
+    let run::Running { node, config: c } = run::start(home).await?;
     let mut tick = tokio::time::interval(Duration::from_secs(status_every.max(1)));
     loop {
         tokio::select! {
