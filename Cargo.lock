@@ -3004,7 +3004,16 @@ dependencies = [
 name = "synth-transport-iroh"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "iroh",
+ "rand 0.9.5",
+ "synth-core",
+ "synth-engine",
+ "synth-transport",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

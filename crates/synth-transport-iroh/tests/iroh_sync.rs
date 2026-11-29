@@ -1,0 +1,74 @@
+//! Two engine nodes syncing over real Iroh QUIC on loopback, with discovery and relays off.
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use synth_core::ShareId;
+use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig};
+use synth_transport::{PeerAddr, Transport};
+use synth_transport_iroh::{device_id_for, generate_secret, IrohOptions, IrohTransport};
+
+const SHARE: ShareId = ShareId([7; 16]);
+
+fn cfg(dir: &Path, name: &str, peer: PeerAddr) -> NodeConfig {
+    NodeConfig {
+        name: name.into(),
+        db_path: dir.join(name).join("index.db"),
+        shares: vec![ShareConfig {
+            id: SHARE,
+            root: dir.join(name).join("share"),
+            members: vec![Member { device: peer.id, role: Role::ReadWrite }],
+            self_role: Role::ReadWrite,
+            case_insensitive: None,
+        }],
+        peers: vec![peer],
+        scan_interval: Duration::from_millis(300),
+        dial_interval: Duration::from_millis(200),
+        pull_interval: Duration::from_millis(200),
+    }
+}
+
+async fn wait(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timeout: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_nodes_over_iroh_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sa, sb) = (generate_secret(), generate_secret());
+    let opts = IrohOptions { bind: vec!["127.0.0.1:0".parse().unwrap()], relays: vec![] };
+    let ta = Arc::new(IrohTransport::bind(sa, opts.clone()).await.unwrap());
+    let tb = Arc::new(IrohTransport::bind(sb, opts).await.unwrap());
+    assert_eq!(ta.local_id(), device_id_for(&sa));
+    let addr_a = PeerAddr { id: ta.local_id(), addrs: ta.local_addrs() };
+    let addr_b = PeerAddr { id: tb.local_id(), addrs: tb.local_addrs() };
+    assert!(addr_a.addrs.iter().all(|a| a.ip().is_loopback()), "{:?}", addr_a.addrs);
+
+    let a = Node::start(cfg(dir.path(), "a", addr_b), ta).await.unwrap();
+    let b = Node::start(cfg(dir.path(), "b", addr_a), tb).await.unwrap();
+    let ra = dir.path().join("a/share");
+    let rb = dir.path().join("b/share");
+
+    let big: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i * 31 % 253) as u8).collect();
+    std::fs::create_dir_all(ra.join("raw")).unwrap();
+    std::fs::write(ra.join("raw/DSC_0001.NEF"), &big).unwrap();
+    std::fs::write(ra.join("raw/DSC_0001.xmp"), b"<x/>").unwrap();
+    a.scan_now().await.unwrap();
+    wait("B receives over QUIC", || std::fs::read(rb.join("raw/DSC_0001.NEF")).ok().as_deref() == Some(&big[..])).await;
+
+    std::fs::write(rb.join("from-b.txt"), b"hello A").unwrap();
+    b.scan_now().await.unwrap();
+    wait("A receives", || ra.join("from-b.txt").exists()).await;
+
+    let peers = a.connected_peers();
+    assert_eq!(peers.len(), 1);
+    assert!(peers[0].1.starts_with("direct"), "path: {}", peers[0].1);
+    println!("A sees B via {}", peers[0].1);
+    a.shutdown().await;
+    b.shutdown().await;
+}
