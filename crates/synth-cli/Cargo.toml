@@ -4,4 +4,21 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "synth-sync"
+path = "src/main.rs"
+
 [dependencies]
+synth-core = { workspace = true }
+synth-engine = { workspace = true }
+synth-store = { workspace = true }
+synth-transport = { workspace = true }
+synth-transport-iroh = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

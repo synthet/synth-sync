@@ -35,5 +35,5 @@ filetime = "0.2"
 tempfile = "3"
 proptest = "1"
 rand = "0.9"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
