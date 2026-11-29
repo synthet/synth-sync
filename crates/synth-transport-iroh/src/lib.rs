@@ -130,8 +130,8 @@ impl Transport for IrohTransport {
     async fn connect(&self, peer: &PeerAddr) -> Result<Arc<dyn Connection>> {
         let pk = PublicKey::from_bytes(&peer.id.0).map_err(|e| anyhow!("bad peer key: {e}"))?;
         let mut addr = EndpointAddr::new(pk);
-        for a in &peer.addrs {
-            addr = addr.with_ip_addr(*a);
+        for a in peer.resolve().await {
+            addr = addr.with_ip_addr(a);
         }
         let conn = self
             .ep

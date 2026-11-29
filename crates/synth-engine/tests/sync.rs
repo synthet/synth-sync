@@ -87,6 +87,7 @@ impl Harness {
                 .map(|(m, _)| PeerAddr {
                     id: dev(*m),
                     addrs: vec![],
+                    hosts: vec![],
                 })
                 .collect(),
             scan_interval: Duration::from_secs(3600),

@@ -128,9 +128,10 @@ enum PeerCmd {
     /// Add a peer device and give it access to a share.
     Add {
         id: String,
-        /// Address(es) where the peer can be reached directly (IP:port).
+        /// Where the peer can be reached: IP:port, or host:port (e.g. pc.lan:47910), which is
+        /// resolved at every dial so a changed DHCP address is still found. Repeatable.
         #[arg(long)]
-        addr: Vec<SocketAddr>,
+        addr: Vec<String>,
         #[arg(long)]
         share: String,
         #[arg(long, value_enum, default_value_t = RoleArg::Rw)]
@@ -314,24 +315,31 @@ async fn main() -> Result<()> {
                 device: dev,
                 role: role.into(),
             });
+            let (addrs, hosts) = synth_cli::config::split_peer_addrs(&addr)?;
             match c.peers.iter_mut().find(|p| p.id == dev) {
                 Some(p) => {
-                    for a in addr {
+                    for a in addrs {
                         if !p.addrs.contains(&a) {
                             p.addrs.push(a);
+                        }
+                    }
+                    for h in hosts {
+                        if !p.hosts.contains(&h) {
+                            p.hosts.push(h);
                         }
                     }
                 }
                 None => c.peers.push(PeerAddr {
                     id: dev,
-                    addrs: addr,
+                    addrs,
+                    hosts,
                 }),
             }
             save(&home, &c)?;
         }
         Cmd::Peer(PeerCmd::List) => {
             for p in load(&home)?.peers {
-                println!("{}  {:?}", p.id, p.addrs);
+                println!("{}  {:?}  {:?}", p.id, p.addrs, p.hosts);
             }
         }
         Cmd::RelayAdd { url } => {

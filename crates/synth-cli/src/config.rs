@@ -7,6 +7,24 @@ use synth_core::DeviceId;
 use synth_engine::ShareConfig;
 use synth_transport::PeerAddr;
 
+/// Split `--addr` values into socket addresses and `host:port` names ([`PeerAddr::hosts`]).
+pub fn split_peer_addrs(values: &[String]) -> Result<(Vec<SocketAddr>, Vec<String>)> {
+    let (mut addrs, mut hosts) = (Vec::new(), Vec::new());
+    for v in values {
+        if let Ok(a) = v.parse::<SocketAddr>() {
+            addrs.push(a);
+            continue;
+        }
+        match v.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !h.contains(':') && p.parse::<u16>().is_ok() => {
+                hosts.push(v.clone())
+            }
+            _ => anyhow::bail!("{v:?} is neither IP:port nor host:port"),
+        }
+    }
+    Ok((addrs, hosts))
+}
+
 /// The `--home` default shared by the CLI and the tray.
 pub const DEFAULT_HOME: &str = "~/.synth-sync";
 
@@ -77,4 +95,23 @@ pub fn load_secret(home: &Path) -> Result<[u8; 32]> {
 pub fn abs(p: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(p)?;
     Ok(plain_path(std::fs::canonicalize(p)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_addrs_split_into_ips_and_host_names() {
+        let v: Vec<String> = ["192.0.2.10:47910", "[::1]:5", "nas.lan:47910", "pc:1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (a, h) = split_peer_addrs(&v).unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(h, vec!["nas.lan:47910", "pc:1"]);
+        for bad in ["nas.lan", ":47910", "host:99999", "a:b:c"] {
+            assert!(split_peer_addrs(&[bad.to_string()]).is_err(), "{bad}");
+        }
+    }
 }

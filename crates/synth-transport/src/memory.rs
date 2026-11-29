@@ -194,6 +194,7 @@ mod tests {
             .connect(&PeerAddr {
                 id: b,
                 addrs: vec![],
+                hosts: vec![],
             })
             .await
             .unwrap();
@@ -215,7 +216,8 @@ mod tests {
         assert!(
             ta.connect(&PeerAddr {
                 id: b,
-                addrs: vec![]
+                addrs: vec![],
+                hosts: vec![],
             })
             .await
             .is_err()
