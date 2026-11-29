@@ -162,131 +162,74 @@ impl Level {
     }
 }
 
-/// A Windows `.ico` with one 32-bit image per size (PNG-free DIB entries, alpha in the pixels).
-pub fn ico_bytes(level: Level, sizes: &[u32]) -> Vec<u8> {
-    let images: Vec<Vec<u8>> = sizes
-        .iter()
-        .map(|&s| {
-            let rgba = icon_rgba(level, s);
-            let mask_row = s.div_ceil(32) * 4;
-            let mut img = Vec::with_capacity(40 + (s * s * 4 + mask_row * s) as usize);
-            for v in [40u32, s, 2 * s] {
-                img.extend_from_slice(&v.to_le_bytes());
-            }
-            img.extend_from_slice(&1u16.to_le_bytes()); // planes
-            img.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
-            img.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-            img.extend_from_slice(&(s * s * 4 + mask_row * s).to_le_bytes());
-            img.extend_from_slice(&[0u8; 16]); // resolution, palette
-            for y in (0..s).rev() {
-                for x in 0..s {
-                    let i = ((y * s + x) * 4) as usize;
-                    img.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
-                }
-            }
-            img.resize(img.len() + (mask_row * s) as usize, 0); // AND mask: alpha decides
-            img
-        })
-        .collect();
-    let mut out = Vec::new();
-    for v in [0u16, 1, sizes.len() as u16] {
-        out.extend_from_slice(&v.to_le_bytes());
+/// The family app icon (`assets/icons`, rendered by the Synth icon renderer): BMP32 16-128 px
+/// plus PNG 256 px. Written next to the programs by `synth-sync install` and embedded in them.
+pub const APP_ICO: &[u8] = include_bytes!("../../../assets/icons/out/app.ico");
+
+/// The family mark at 32 px, the tray icon's base.
+const MARK_32_PNG: &[u8] = include_bytes!("../../../assets/icons/out/png/32.png");
+
+/// Status dot colour (sRGB), or none when everything is fine.
+pub fn dot_rgb(level: Level) -> Option<[u8; 3]> {
+    match level {
+        Level::Ok => None,
+        other => Some(other.rgb()),
     }
-    let mut offset = 6 + 16 * sizes.len();
-    for (&s, img) in sizes.iter().zip(&images) {
-        let b = if s >= 256 { 0 } else { s as u8 };
-        out.extend_from_slice(&[b, b, 0, 0]);
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&32u16.to_le_bytes());
-        out.extend_from_slice(&(img.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(offset as u32).to_le_bytes());
-        offset += img.len();
-    }
-    for img in images {
-        out.extend_from_slice(&img);
-    }
-    out
 }
 
-/// A square RGBA icon: a coloured disc with a white ring of two sync arrows. Drawn in code
-/// (4x supersampled) so each level gets its own colour without image assets.
-pub fn icon_rgba(level: Level, size: u32) -> Vec<u8> {
-    let [r, g, b] = level.rgb();
-    let n = size as f32;
-    let c = n / 2.0;
-    let (disc, ring_out, ring_in) = (n * 0.48, n * 0.34, n * 0.23);
-    let mut out = vec![0u8; (size * size * 4) as usize];
-    const SS: u32 = 4;
+/// The tray icon for `level`: the family mark with a status dot in the lower-right corner
+/// (no dot when up to date). Returns 32x32 RGBA.
+pub fn tray_icon_rgba(level: Level) -> (Vec<u8>, u32) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(MARK_32_PNG))
+        .read_info()
+        .expect("bundled 32 px mark decodes");
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .expect("bundled 32 px mark frame");
+    buf.truncate(info.buffer_size());
+    assert!(
+        info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight,
+        "32.png must be 8-bit RGBA"
+    );
+    let size = info.width;
+    let Some([r, g, b]) = dot_rgb(level) else {
+        return (buf, size);
+    };
+    // Dot centred at (25.5, 25.5): radius 5.5 in the level colour, ringed to 7 px in the plate
+    // colour so it reads on the silver glyph and on light or dark taskbars. 4x4 supersampled.
+    let (cx, cy, r_dot, r_ring) = (25.5f32, 25.5f32, 5.5f32, 7.0f32);
     for y in 0..size {
         for x in 0..size {
-            let (mut cover, mut white) = (0u32, 0u32);
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32 - c;
-                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32 - c;
-                    let d = (px * px + py * py).sqrt();
-                    if d > disc {
-                        continue;
-                    }
-                    cover += 1;
-                    if is_arrow(px, py, d, ring_in, ring_out) {
-                        white += 1;
+            let (mut dot, mut ring) = (0u32, 0u32);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let dx = x as f32 + (sx as f32 + 0.5) / 4.0 - cx;
+                    let dy = y as f32 + (sy as f32 + 0.5) / 4.0 - cy;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d <= r_dot {
+                        dot += 1;
+                    } else if d <= r_ring {
+                        ring += 1;
                     }
                 }
             }
-            let i = ((y * size + x) * 4) as usize;
-            let total = SS * SS;
-            if cover == 0 {
+            if dot + ring == 0 {
                 continue;
             }
-            let w = white as f32 / cover as f32;
-            let mix = |base: u8| (base as f32 * (1.0 - w) + 255.0 * w).round() as u8;
-            out[i] = mix(r);
-            out[i + 1] = mix(g);
-            out[i + 2] = mix(b);
-            out[i + 3] = (255 * cover / total) as u8;
+            let i = ((y * size + x) * 4) as usize;
+            let (fd, fr) = (dot as f32 / 16.0, ring as f32 / 16.0);
+            let cover = fd + fr;
+            let base_a = buf[i + 3] as f32 / 255.0;
+            for (c, dot_c, ring_c) in [(0, r, 0x10u8), (1, g, 0x10), (2, b, 0x14)] {
+                let over = (dot_c as f32 * fd + ring_c as f32 * fr) / cover;
+                let base = buf[i + c] as f32;
+                buf[i + c] = (over * cover + base * (1.0 - cover)).round() as u8;
+            }
+            buf[i + 3] = ((cover + base_a * (1.0 - cover)) * 255.0).round() as u8;
         }
     }
-    out
-}
-
-/// Two arcs of the ring with a gap at each end of a diagonal, each ending in an arrow head.
-fn is_arrow(px: f32, py: f32, d: f32, r_in: f32, r_out: f32) -> bool {
-    use std::f32::consts::PI;
-    let a = py.atan2(px); // -PI..PI
-    // Arc bodies: leave gaps around 45 and 225 degrees.
-    let gap = 0.35;
-    let near = |t: f32| {
-        let mut x = (a - t).abs() % (2.0 * PI);
-        if x > PI {
-            x = 2.0 * PI - x;
-        }
-        x
-    };
-    let on_ring = d >= r_in && d <= r_out;
-    if on_ring && near(PI / 4.0) > gap && near(-3.0 * PI / 4.0) > gap {
-        return true;
-    }
-    // Arrow heads: triangles just past each arc end, pointing along the ring.
-    let mid = (r_in + r_out) / 2.0;
-    let half = (r_out - r_in) * 1.05;
-    for (end, dir) in [(PI / 4.0 - gap, 1.0f32), (-3.0 * PI / 4.0 - gap, 1.0)] {
-        // Local frame at the arc end: t along the ring (in radians * mid), s radial.
-        let mut da = a - end;
-        while da > PI {
-            da -= 2.0 * PI;
-        }
-        while da < -PI {
-            da += 2.0 * PI;
-        }
-        let t = da * mid * dir;
-        let s = d - mid;
-        let len = half * 1.6;
-        if t >= 0.0 && t <= len && s.abs() <= half * (1.0 - t / len) {
-            return true;
-        }
-    }
-    false
+    (buf, size)
 }
 
 #[cfg(test)]
@@ -376,51 +319,52 @@ mod tests {
     }
 
     #[test]
-    fn ico_file_has_one_valid_entry_per_size() {
-        let sizes = [16u32, 32, 48, 256];
-        let b = ico_bytes(Level::Ok, &sizes);
+    fn app_ico_is_the_family_set() {
+        let b = APP_ICO;
         let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
-        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-        assert!(b.len() > 6);
-        assert_eq!(
-            (u16_at(0), u16_at(2), u16_at(4)),
-            (0, 1, sizes.len() as u16)
-        );
-        for (i, &s) in sizes.iter().enumerate() {
-            let e = 6 + i * 16;
-            let w = if b[e] == 0 { 256 } else { b[e] as u32 };
-            assert_eq!(w, s);
-            assert_eq!(u16_at(e + 6), 32, "bits per pixel");
-            let (len, off) = (u32_at(e + 8) as usize, u32_at(e + 12) as usize);
-            assert!(off + len <= b.len());
-            // BITMAPINFOHEADER: size 40, width s, height 2s (XOR + AND masks).
-            assert_eq!(u32_at(off), 40);
-            assert_eq!(u32_at(off + 4), s);
-            assert_eq!(u32_at(off + 8), 2 * s);
-            // Centre pixel (rows are bottom-up, BGRA) is the level colour, opaque.
-            let row = s / 2;
-            let p = off + 40 + ((row * s + s / 2) * 4) as usize;
-            let [r, g, bl] = Level::Ok.rgb();
-            assert_eq!(&b[p..p + 4], &[bl, g, r, 255]);
+        assert_eq!((u16_at(0), u16_at(2)), (0, 1));
+        let sizes: Vec<u32> = (0..u16_at(4) as usize)
+            .map(|i| {
+                if b[6 + i * 16] == 0 {
+                    256
+                } else {
+                    b[6 + i * 16] as u32
+                }
+            })
+            .collect();
+        for s in [16, 32, 48, 256] {
+            assert!(sizes.contains(&s), "{sizes:?}");
         }
     }
 
     #[test]
-    fn icon_shape_and_colours() {
-        let px = |v: &[u8], size: u32, x: u32, y: u32| {
-            let i = ((y * size + x) * 4) as usize;
+    fn tray_icon_is_the_mark_plus_a_status_dot() {
+        let px = |v: &[u8], x: u32, y: u32| {
+            let i = ((y * 32 + x) * 4) as usize;
             [v[i], v[i + 1], v[i + 2], v[i + 3]]
         };
-        for level in [Level::Ok, Level::Idle, Level::Attention, Level::Error] {
-            let v = icon_rgba(level, 32);
-            assert_eq!(v.len(), 32 * 32 * 4);
-            assert_eq!(px(&v, 32, 0, 0)[3], 0, "corner is transparent");
-            let centre = px(&v, 32, 16, 16);
-            assert_eq!(centre[3], 255);
-            assert_eq!(&centre[..3], &level.rgb(), "centre shows the level colour");
-            // Somewhere on the ring is white.
-            assert!((0..32).any(|x| px(&v, 32, x, 16)[..3] == [255, 255, 255]));
+        let (ok, size) = tray_icon_rgba(Level::Ok);
+        assert_eq!(size, 32);
+        assert_eq!(ok.len(), 32 * 32 * 4);
+        // The plate: opaque near-black at a point off the glyph, transparent corner.
+        assert_eq!(px(&ok, 0, 0)[3], 0);
+        let plate = px(&ok, 6, 16);
+        assert!(
+            plate[3] == 255 && plate[0] < 40 && plate[1] < 40 && plate[2] < 40,
+            "{plate:?}"
+        );
+        for level in [Level::Idle, Level::Attention, Level::Error] {
+            let (v, _) = tray_icon_rgba(level);
+            let dot = px(&v, 25, 25);
+            assert_eq!(&dot[..3], &level.rgb(), "{level:?}");
+            assert_eq!(dot[3], 255);
+            // Away from the dot, the mark is unchanged.
+            assert_eq!(px(&v, 6, 16), plate);
         }
-        assert_ne!(icon_rgba(Level::Ok, 16), icon_rgba(Level::Error, 16));
+        assert_ne!(
+            tray_icon_rgba(Level::Idle).0,
+            tray_icon_rgba(Level::Error).0
+        );
+        assert_eq!(dot_rgb(Level::Ok), None);
     }
 }

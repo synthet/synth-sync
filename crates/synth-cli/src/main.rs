@@ -206,13 +206,7 @@ async fn main() -> Result<()> {
             }
             let tray = dir.join(synth_cli::logon::PROGRAMS[1]);
             let icon = dir.join("synth-sync.ico");
-            std::fs::write(
-                &icon,
-                synth_cli::tray_state::ico_bytes(
-                    synth_cli::tray_state::Level::Ok,
-                    &[16, 20, 24, 32, 40, 48, 64, 96, 128],
-                ),
-            )?;
+            std::fs::write(&icon, synth_cli::tray_state::APP_ICO)?;
             println!("installed {}", icon.display());
             if !no_shortcut {
                 let lnk = synth_cli::shortcut::desktop_dir()?.join("Synth Sync.lnk");

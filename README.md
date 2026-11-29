@@ -86,9 +86,9 @@ Run the daemon on both devices:
 ## Tray app (Windows)
 
 `synth-sync-tray --home <home>` runs the node with a notification-area icon instead of a
-console. Its colour shows the state: green up to date, grey waiting for peers, amber some paths
-need attention, red not syncing a share (folder missing, deletions held, or the node could not
-start). The menu lists each share, opens share folders and the log (`<home>/synth-sync.log`),
+console. A status dot on the icon shows the state: none when up to date, grey waiting for peers,
+amber some paths need attention, red not syncing a share (folder missing, deletions held, or the
+node could not start). The menu lists each share, opens share folders and the log (`<home>/synth-sync.log`),
 syncs now, toggles **Start at logon**, and quits. One process per home: the tray and
 `synth-sync daemon` refuse to run for a home the other already runs.
 
@@ -112,6 +112,12 @@ registered locally was left alone. If Defender flags a build you trust, report i
 
 Windows 11 puts new tray icons in the overflow (^) at first; drag it onto the taskbar to keep it
 visible.
+
+The icon is the Synth app-icon family mark for Synth Sync (two arrows round a loop on the dark
+plate). Masters are in `assets/icons/` (`mark.svg`, `mark-32.svg`, `mark-16.svg`); `assets/icons/out/`
+holds the rendered set from the family renderer. The executables embed `app.ico`; the tray adds a
+status dot (grey waiting for peers, amber attention, red not syncing) and shows the plain mark when
+everything is up to date.
 
 ## Tests
 

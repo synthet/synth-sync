@@ -24,7 +24,7 @@ mod win {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use synth_cli::config::{DEFAULT_HOME, home_dir, load};
-    use synth_cli::tray_state::{Level, Snapshot, icon_rgba};
+    use synth_cli::tray_state::{Level, Snapshot, tray_icon_rgba};
     use synth_cli::{instance, logon, run};
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
@@ -72,7 +72,8 @@ mod win {
     }
 
     fn icon(level: Level) -> Icon {
-        Icon::from_rgba(icon_rgba(level, 32), 32, 32).expect("32x32 RGBA icon")
+        let (rgba, size) = tray_icon_rgba(level);
+        Icon::from_rgba(rgba, size, size).expect("family tray icon")
     }
 
     /// Log to `<home>/synth-sync.log`, starting a new file (keeping one old one) past 10 MB.

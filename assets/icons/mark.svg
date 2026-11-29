@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title description">
+  <title id="title">Synth Sync — app icon</title>
+  <desc id="description">Two curved arrows chasing round a loop: peer-to-peer folder sync. Synth app icon family.</desc>
+  <defs>
+    <linearGradient id="silver" x1="0" y1="0" x2="0.65" y2="1">
+      <stop stop-color="#F8FAFC"/>
+      <stop offset="0.45" stop-color="#C3CFDC"/>
+      <stop offset="1" stop-color="#A9B7C6"/>
+    </linearGradient>
+  </defs>
+  <g id="foundation">
+    <rect x="64" y="64" width="896" height="896" rx="184" fill="#101014"/>
+  </g>
+  <g id="glyph" fill="url(#silver)">
+    <path d="M 272.5,447.8 A 248,248 0 0 1 702.0,352.6 L 622.3,419.4 A 144,144 0 0 0 372.9,474.7 Z"/>
+    <path d="M 591.7,445.2 L 732.6,326.9 L 708.0,512.0 Z"/>
+    <path d="M 751.5,576.2 A 248,248 0 0 1 322.0,671.4 L 401.7,604.6 A 144,144 0 0 0 651.1,549.3 Z"/>
+    <path d="M 432.3,578.8 L 291.4,697.1 L 316.0,512.0 Z"/>
+  </g>
+</svg>
