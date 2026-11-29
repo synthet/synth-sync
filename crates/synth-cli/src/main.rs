@@ -75,6 +75,13 @@ enum ShareCmd {
         role: RoleArg,
     },
     List,
+    /// Add ignore patterns to a share (see `specs/sync-semantics.md` [S-IG-2] for the syntax).
+    /// Built-in defaults always apply. Restart the daemon to pick up changes.
+    Ignore {
+        id: String,
+        #[arg(required = true)]
+        patterns: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -124,12 +131,30 @@ fn default_scan() -> f64 {
 }
 
 fn home_dir(s: &str) -> PathBuf {
-    if let Some(rest) = s.strip_prefix("~/")
-        && let Some(h) = std::env::var_os("HOME")
+    // Windows has no HOME unless a POSIX shell set one; USERPROFILE is the equivalent.
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
+        && let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
     {
         return PathBuf::from(h).join(rest);
     }
     PathBuf::from(s)
+}
+
+/// `canonicalize` on Windows returns verbatim paths (`\\?\D:\x`, `\\?\UNC\srv\x`). They work,
+/// but they are surprising in config and logs, so store the ordinary spelling when it is
+/// equivalent: a drive or UNC path whose components need no verbatim escape.
+fn plain_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+        && rest.len() < 260
+    {
+        return PathBuf::from(rest);
+    }
+    p
 }
 
 fn load(home: &Path) -> Result<FileConfig> {
@@ -154,7 +179,7 @@ fn load_secret(home: &Path) -> Result<[u8; 32]> {
 
 fn abs(p: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(p)?;
-    Ok(std::fs::canonicalize(p)?)
+    Ok(plain_path(std::fs::canonicalize(p)?))
 }
 
 #[tokio::main]
@@ -206,6 +231,7 @@ async fn main() -> Result<()> {
                 members: vec![],
                 self_role: Role::ReadWrite,
                 case_insensitive: None,
+                ignore: vec![],
             });
             save(&home, &c)?;
             println!("{id}");
@@ -222,19 +248,38 @@ async fn main() -> Result<()> {
                 members: vec![],
                 self_role: role.into(),
                 case_insensitive: None,
+                ignore: vec![],
             });
             save(&home, &c)?;
         }
         Cmd::Share(ShareCmd::List) => {
             for s in load(&home)?.shares {
                 println!(
-                    "{}  {}  {:?}  members={}",
+                    "{}  {}  {:?}  members={}  ignore={:?}",
                     s.id,
                     s.root.display(),
                     s.self_role,
-                    s.members.len()
+                    s.members.len(),
+                    s.ignore
                 );
             }
+        }
+        Cmd::Share(ShareCmd::Ignore { id, patterns }) => {
+            let mut c = load(&home)?;
+            let id: ShareId = id.parse()?;
+            synth_core::IgnoreSet::new(patterns.iter().map(String::as_str))
+                .map_err(anyhow::Error::msg)?;
+            let s = c
+                .shares
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown share {id}"))?;
+            for p in patterns {
+                if !s.ignore.contains(&p) {
+                    s.ignore.push(p);
+                }
+            }
+            save(&home, &c)?;
         }
         Cmd::Peer(PeerCmd::Add {
             id,

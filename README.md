@@ -5,7 +5,8 @@ by public key over QUIC ([Iroh](https://github.com/n0-computer/iroh)) at address
 configure. There is no discovery service, no relays (unless you add your own) and no telemetry.
 
 > **Status: research spike.** It is not production-ready, has not had a security audit, and has
-> not been tested on Windows, macOS or real NAT networks. It is meant to test the design in
+> not been tested on macOS or real NAT networks. On Windows 11 the test suite and a two-daemon
+> loopback run pass; it has not run there as a long-lived service. It is meant to test the design in
 > `specs/`, not to protect data you care about. Keep independent backups: sync is not backup.
 
 ## What works
@@ -23,6 +24,9 @@ configure. There is no discovery service, no relays (unless you add your own) an
 - Strangers get nothing. Path traversal, symlink escapes and case-only name collisions are
   refused.
 - Strict private mode, verified by a network-namespace + strace test (`scripts/e2e-lan.sh`).
+- Scan safety: a missing or unmounted share folder, an unreadable directory or a locked file
+  is never mistaken for a deletion ([S-SM-4], [S-SM-5]).
+- Ignore patterns with defaults for OS clutter and Resilio leftovers (`synth-sync share ignore`).
 
 ## Layout
 
@@ -30,6 +34,7 @@ configure. There is no discovery service, no relays (unless you add your own) an
 |---|---|
 | `specs/sync-semantics.md` | Normative sync rules (`[S-…]` tags cited by the tests) |
 | `specs/transport-scorecard.md` | Measured Iroh vs rust-libp2p comparison |
+| `specs/resilio-replacement-plan.md` | Plan for replacing a Resilio Sync deployment |
 | `crates/synth-core` | IDs, version vectors, paths, reconciliation, wire protocol (pure, property-tested) |
 | `crates/synth-store` | SQLite (WAL, `synchronous=FULL`) index |
 | `crates/synth-fs` | Walking, hashing, safe path resolution, atomic install |
@@ -93,6 +98,7 @@ internet and fails if any non-loopback destination is contacted.
 - Tombstones are never garbage-collected.
 - Blocks are fetched one request at a time (about 1.1 Gbit/s on loopback; see scorecard).
 - No filesystem watcher yet (periodic scan only), no GUI, no local API, no version history.
+- No background service or autostart; `secret.key` gets no restrictive ACL on Windows.
 - The symlink-safety check is check-then-use (spec [S-PA-2] lists the `openat2` follow-up).
 
 ## License

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use synth_core::path::RESERVED_DIR;
-use synth_core::{BLOCK_SIZE, EntryKind, FileEntry, RelPath};
+use synth_core::{BLOCK_SIZE, EntryKind, FileEntry, IgnoreSet, RelPath};
 
 /// What a walk observed for one path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +21,27 @@ pub struct DiskItem {
 pub struct Skipped {
     pub path: PathBuf,
     pub reason: String,
+    /// Set when the walk could not observe this path (or, for a directory, its contents):
+    /// whatever the index holds at or below it must be treated as unknown, never as deleted.
+    pub uncertain: Option<RelPath>,
+}
+
+/// Is `root` an attached share? It must be a directory holding the reserved `.synth` marker
+/// directory. A missing root (unplugged drive, unmounted volume, moved folder) or an empty
+/// folder in its place must never be scanned, because every indexed file would look deleted.
+pub fn check_share_root(root: &Path) -> Result<()> {
+    match fs::symlink_metadata(root) {
+        Ok(md) if md.file_type().is_dir() => {}
+        Ok(_) => bail!("share root {} is not a directory", root.display()),
+        Err(e) => bail!("share root {} is not available: {e}", root.display()),
+    }
+    match fs::symlink_metadata(root.join(RESERVED_DIR)) {
+        Ok(md) if md.file_type().is_dir() => Ok(()),
+        _ => bail!(
+            "share root {} has no {RESERVED_DIR} marker; is the right folder or drive attached?",
+            root.display()
+        ),
+    }
 }
 
 pub fn mtime_ns(md: &fs::Metadata) -> i64 {
@@ -55,23 +76,43 @@ fn item_from(path: RelPath, md: &fs::Metadata) -> Option<DiskItem> {
     })
 }
 
-/// Walk a share root. Never follows symlinks and never enters `.synth` ([S-CT-6], [S-PA-5]).
-pub fn walk(root: &Path) -> Result<(Vec<DiskItem>, Vec<Skipped>)> {
+/// Walk a share root. Never follows symlinks, never enters `.synth` ([S-CT-6], [S-PA-5]) and
+/// never enters or reports ignored paths ([S-IG-3]).
+pub fn walk(root: &Path, ignore: &IgnoreSet) -> Result<(Vec<DiskItem>, Vec<Skipped>)> {
     let mut items = Vec::new();
     let mut skipped = Vec::new();
     let it = walkdir::WalkDir::new(root)
         .follow_links(false)
         .min_depth(1)
         .into_iter();
-    let it = it.filter_entry(|e| !(e.depth() == 1 && e.file_name() == RESERVED_DIR));
+    let it = it.filter_entry(|e| {
+        if e.depth() == 1 && e.file_name() == RESERVED_DIR {
+            return false;
+        }
+        // Paths that are not valid RelPaths are reported by the loop below.
+        match e.path().strip_prefix(root).map(RelPath::from_fs_relative) {
+            Ok(Ok(rel)) => !ignore.is_ignored(&rel),
+            _ => true,
+        }
+    });
     for ent in it {
         let ent = match ent {
             Ok(e) => e,
             Err(err) => {
-                skipped.push(Skipped {
-                    path: err.path().map(Path::to_path_buf).unwrap_or_default(),
-                    reason: err.to_string(),
-                });
+                let path = err.path().map(Path::to_path_buf).unwrap_or_default();
+                let rel = path.strip_prefix(root).ok().map(Path::to_path_buf);
+                match rel {
+                    // The root itself could not be read: there is no partial answer.
+                    None => bail!("cannot read share root {}: {err}", root.display()),
+                    Some(r) if r.as_os_str().is_empty() => {
+                        bail!("cannot read share root {}: {err}", root.display())
+                    }
+                    Some(r) => skipped.push(Skipped {
+                        uncertain: RelPath::from_fs_relative(&r).ok(),
+                        path,
+                        reason: err.to_string(),
+                    }),
+                }
                 continue;
             }
         };
@@ -85,6 +126,7 @@ pub fn walk(root: &Path) -> Result<(Vec<DiskItem>, Vec<Skipped>)> {
                 skipped.push(Skipped {
                     path: ent.path().to_path_buf(),
                     reason: e.to_string(),
+                    uncertain: None,
                 });
                 continue;
             }
@@ -95,6 +137,7 @@ pub fn walk(root: &Path) -> Result<(Vec<DiskItem>, Vec<Skipped>)> {
                 skipped.push(Skipped {
                     path: ent.path().to_path_buf(),
                     reason: e.to_string(),
+                    uncertain: Some(rel),
                 });
                 continue;
             }
@@ -104,6 +147,7 @@ pub fn walk(root: &Path) -> Result<(Vec<DiskItem>, Vec<Skipped>)> {
             None => skipped.push(Skipped {
                 path: ent.path().to_path_buf(),
                 reason: "not a regular file or directory".into(),
+                uncertain: None,
             }),
         }
     }
@@ -194,28 +238,47 @@ pub fn disk_matches(root: &Path, p: &RelPath, entry: Option<&FileEntry>) -> Resu
     })
 }
 
-/// A differently-spelled sibling with the same collision key on disk ([S-PA-3]).
+/// The on-disk name that has the same collision key as some component of `p` but a
+/// different spelling, checking every ancestor as well as the final name ([S-PA-3]).
+/// A remote `photos/new.jpg` collides with a local `Photos/` directory just as a remote
+/// `photo.jpg` collides with a local `Photo.jpg`. Stops at the first component that does not
+/// exist on disk in any spelling, since nothing below it can collide.
 pub fn disk_collision(root: &Path, p: &RelPath) -> Result<Option<String>> {
-    let parent = match p.parent() {
-        Some(pp) => safe_target(root, &pp)?,
-        None => root.to_path_buf(),
-    };
-    let rd = match fs::read_dir(&parent) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let want = p.file_name();
-    let key = want.to_lowercase();
-    for ent in rd {
-        let ent = ent?;
-        let name = ent.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let nfc = RelPath::parse(name)
-            .map(|r| r.as_str().to_string())
-            .unwrap_or_default();
-        if nfc != want && nfc.to_lowercase() == key {
-            return Ok(Some(name.to_string()));
+    let comps: Vec<&str> = p.components().collect();
+    let mut dir = root.to_path_buf();
+    for (i, want) in comps.iter().enumerate() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let key = want.to_lowercase();
+        let mut exact = false;
+        let mut other = None;
+        for ent in rd {
+            let ent = ent?;
+            let name = ent.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let nfc = RelPath::parse(name)
+                .map(|r| r.as_str().to_string())
+                .unwrap_or_default();
+            if nfc == *want {
+                exact = true;
+            } else if nfc.to_lowercase() == key {
+                other = Some(name.to_string());
+            }
+        }
+        if !exact {
+            return Ok(other);
+        }
+        dir.push(want);
+        if i + 1 < comps.len() {
+            match fs::symlink_metadata(&dir) {
+                Ok(md) if md.file_type().is_dir() => {}
+                Ok(_) => bail!("ancestor {} of {p} is not a directory", dir.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     Ok(None)
@@ -381,7 +444,26 @@ pub fn verified_blocks(path: &Path, want: &[[u8; 32]]) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+
+    /// A link to a directory that the walker and resolver must never follow. Unix: a symlink.
+    /// Windows: a directory junction, which needs no privileges (unlike symlinks) and is what
+    /// a user or another program is most likely to have created inside a share.
+    fn dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mklink /J failed: {out:?}");
+        }
+    }
 
     fn rp(s: &str) -> RelPath {
         RelPath::parse(s).unwrap()
@@ -417,8 +499,10 @@ mod tests {
         fs::write(r.join(".synth/tmp/x.part"), b"x").unwrap();
         fs::create_dir(r.join("sub")).unwrap();
         fs::write(r.join("sub/a"), b"a").unwrap();
-        symlink("/etc", r.join("link")).unwrap();
-        let (items, skipped) = walk(r).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), b"s").unwrap();
+        dir_link(outside.path(), &r.join("link"));
+        let (items, skipped) = walk(r, &IgnoreSet::default()).unwrap();
         let names: Vec<_> = items.iter().map(|i| i.path.to_string()).collect();
         assert_eq!(names.len(), 2, "{names:?}");
         assert!(names.contains(&"sub".to_string()) && names.contains(&"sub/a".to_string()));
@@ -430,7 +514,7 @@ mod tests {
     fn safe_target_refuses_symlinked_ancestor() {
         let d = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        symlink(outside.path(), d.path().join("evil")).unwrap();
+        dir_link(outside.path(), &d.path().join("evil"));
         assert!(safe_target(d.path(), &rp("evil/x")).is_err());
         assert!(install_file(d.path(), &rp("evil/x"), &d.path().join("nope"), 0).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
@@ -465,6 +549,27 @@ mod tests {
         );
         assert_eq!(
             disk_collision(d.path(), &rp("Photos/IMG_001.NEF")).unwrap(),
+            None
+        );
+    }
+
+    // [S-PA-3] an ancestor spelled differently on disk is a collision as well.
+    #[test]
+    fn detects_case_collision_in_ancestor() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("Photos/2026")).unwrap();
+        assert_eq!(
+            disk_collision(d.path(), &rp("photos/new.jpg"))
+                .unwrap()
+                .as_deref(),
+            Some("Photos")
+        );
+        assert_eq!(
+            disk_collision(d.path(), &rp("Photos/2026/new.jpg")).unwrap(),
+            None
+        );
+        assert_eq!(
+            disk_collision(d.path(), &rp("Photos/2026x/new.jpg")).unwrap(),
             None
         );
     }

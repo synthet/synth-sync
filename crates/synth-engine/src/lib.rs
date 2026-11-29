@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use synth_core::{DeviceId, FileEntry, RelPath, ShareId};
+use synth_core::{DeviceId, FileEntry, IgnoreSet, RelPath, ShareId};
 use synth_store::Store;
 use synth_transport::{Connection, PeerAddr, Transport};
 use tokio::sync::{Notify, watch};
@@ -41,6 +41,9 @@ pub struct ShareConfig {
     /// Force case-insensitive collision checks; `None` = probe the filesystem ([S-PA-3]).
     #[serde(default)]
     pub case_insensitive: Option<bool>,
+    /// Ignore patterns, applied on top of the built-in defaults ([S-IG-1]).
+    #[serde(default)]
+    pub ignore: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +99,7 @@ struct ConnHandle {
 
 struct ShareRt {
     cfg: ShareConfig,
+    ignore: IgnoreSet,
     lock: tokio::sync::Mutex<()>,
     case_insensitive: bool,
 }
@@ -185,16 +189,28 @@ impl Node {
         // Re-evaluate every remote row after restart: retries anything left half done.
         let mut shares = HashMap::new();
         for s in &cfg.shares {
-            std::fs::create_dir_all(&s.root)
-                .with_context(|| format!("create {}", s.root.display()))?;
+            // A share with no index yet is new: create its folder and marker. A share with an
+            // index whose folder or marker is missing stays detached; scans and pulls refuse to
+            // touch it ([S-SM-2]) until the folder is back.
+            if store.list(&s.id)?.is_empty() {
+                std::fs::create_dir_all(s.root.join(synth_core::path::RESERVED_DIR))
+                    .with_context(|| format!("create {}", s.root.display()))?;
+            } else if let Err(e) = synth_fs::check_share_root(&s.root) {
+                tracing::error!(share = %s.id, "share detached, not syncing it: {e:#}");
+            }
             store.mark_all_remote_dirty(&s.id)?;
+            let attached = synth_fs::check_share_root(&s.root).is_ok();
             let ci = s
                 .case_insensitive
-                .unwrap_or_else(|| probe_case_insensitive(&s.root));
+                .unwrap_or_else(|| !attached || probe_case_insensitive(&s.root));
+            let ignore = IgnoreSet::with_defaults(s.ignore.iter().map(String::as_str))
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("ignore patterns of share {}", s.id))?;
             shares.insert(
                 s.id,
                 ShareRt {
                     cfg: s.clone(),
+                    ignore,
                     lock: tokio::sync::Mutex::new(()),
                     case_insensitive: ci,
                 },
@@ -216,8 +232,13 @@ impl Node {
             stats: Stats::default(),
         });
         let node = Node(inner.clone());
-        // [S-SM-2] full scan at startup, before talking to anyone.
-        node.scan_now().await?;
+        // [S-SM-2] full scan at startup, before talking to anyone. A share that cannot be
+        // scanned (detached, [S-SM-4]) is logged and left alone; the others still sync.
+        for id in node.0.shares.keys().copied().collect::<Vec<_>>() {
+            if let Err(e) = scan::scan_share(&node.0, &id).await {
+                tracing::error!(share = %id, "initial scan failed: {e:#}");
+            }
+        }
         inner.spawn(net::accept_loop(inner.clone()));
         inner.spawn(net::dial_loop(inner.clone()));
         inner.spawn(scan::scan_loop(inner.clone()));

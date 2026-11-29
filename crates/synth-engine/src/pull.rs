@@ -30,6 +30,8 @@ pub(crate) async fn pull_loop(inner: Arc<Inner>) {
 }
 
 pub(crate) async fn pull_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()> {
+    // Never install into, or delete from, a share whose folder is not attached.
+    synth_fs::check_share_root(&inner.shares[share].cfg.root)?;
     let mut rows = inner.store().dirty_remote(share)?;
     // [S-TB-2]: creations shallowest first, deletions deepest first.
     rows.sort_by_key(|(_, e)| {
@@ -73,12 +75,29 @@ async fn process(
         }
         Some(Role::ReadWrite) => {}
     }
+    // [S-IG-3] whatever peers do with this path, this device does not install or delete it.
+    if inner.shares[share].ignore.is_ignored(&remote.path) {
+        return Ok(Outcome::Done);
+    }
     if let Some(p) = remote.path.local_platform_problem() {
         bail!("not representable on this platform: {p}"); // [S-PA-4]
     }
     let rt = &inner.shares[share];
     let guard = rt.lock.lock().await;
     let local = inner.store().get(share, &remote.path)?;
+    // [S-PA-3] before creating a path, and before anything compares the disk with the index:
+    // on a case-insensitive filesystem a lookup of `photo.nef` finds `Photo.NEF`, so a disk
+    // check (in any branch below) would rescan the other spelling and record a phantom entry
+    // under the new name.
+    if rt.case_insensitive && !remote.deleted && local.as_ref().is_none_or(|l| l.deleted) {
+        let root = &rt.cfg.root;
+        if let Some(other) = index_collision(inner, share, &remote.path)? {
+            bail!("case/normalization collision with {other}");
+        }
+        if let Some(other) = synth_fs::disk_collision(root, &remote.path)? {
+            bail!("case/normalization collision with on-disk {other}");
+        }
+    }
     match reconcile(local.as_ref(), remote) {
         Action::Nothing => Ok(Outcome::Done),
         Action::MergeVersion(e) => {
@@ -230,15 +249,6 @@ async fn apply(
                 inner.put_local(share, e)?;
                 return Ok(Outcome::Done);
             }
-            if rt.case_insensitive {
-                let c = inner.store().colliding(share, &e.path)?;
-                if let Some(other) = c.first() {
-                    bail!("case/normalization collision with {other}"); // [S-PA-3]
-                }
-                if let Some(other) = synth_fs::disk_collision(&root, &e.path)? {
-                    bail!("case/normalization collision with on-disk {other}");
-                }
-            }
             if disk_kind == Some(EntryKind::Dir) && !synth_fs::remove_dir_if_empty(&root, &e.path)?
             {
                 bail!("directory not empty, cannot replace with file");
@@ -257,6 +267,22 @@ async fn apply(
             Ok(Outcome::Done)
         }
     }
+}
+
+/// A live local entry spelled differently from `p` or from one of its ancestors ([S-PA-3]).
+fn index_collision(
+    inner: &Inner,
+    share: &ShareId,
+    p: &synth_core::RelPath,
+) -> Result<Option<synth_core::RelPath>> {
+    let mut cur = Some(p.clone());
+    while let Some(q) = cur {
+        if let Some(other) = inner.store().colliding(share, &q)?.into_iter().next() {
+            return Ok(Some(other));
+        }
+        cur = q.parent();
+    }
+    Ok(None)
 }
 
 /// Assemble `e` in the staging area, reusing verified local data ([S-CT-3], [S-CT-4]).
