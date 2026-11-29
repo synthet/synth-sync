@@ -143,8 +143,19 @@ authorized `ReadWrite` member.
   sequence **and** an administrator retention window (default 30 days) has elapsed. A
   "forget device" action removes a member from the acknowledgement set. *(spike: tombstones
   are kept forever.)*
-- **[S-TB-5]** *(P1)* Files deleted or replaced by sync SHOULD be moved to a per-share
-  versions area (`.synth/versions/`) with a retention policy, since sync is not backup.
+- **[S-TB-5]** Files deleted or replaced by sync are kept in the per-share versions area
+  `.synth/versions/<dirs>/<stem>~<YYYYMMDD-HHMMSS>[-n]<.ext>` (UTC time of the change), since
+  sync is not backup. A deleted file is moved there. A replaced file is hard-linked (copied
+  where links are unsupported) *before* the atomic rename installs the new content, so an
+  interrupted install never loses the old file. Versions older than `keep_versions_days`
+  (default 30; 0 disables the area) are swept hourly. The area lives in `.synth`, so each
+  device keeps its own ([S-CT-6]).
+- **[S-TB-6]** Mass-deletion guard. If one pull pass would delete at least 10 live entries
+  **and** more than `max_delete_percent` (default 50; 100 disables) of the live entries, the
+  device applies everything else but holds those deletions (their rows stay pending) and
+  reports why. An operator releases the current hold with `share accept-deletes`; an accept
+  given while nothing is held is refused, so it cannot pre-authorise a later wipe. This is the
+  network-side twin of [S-SM-4]: it covers a peer whose folder was wiped or replaced.
 
 ## 6. Content, blocks and installation
 

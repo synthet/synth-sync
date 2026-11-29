@@ -23,6 +23,8 @@ fn cfg(dir: &Path, name: &str, peer: PeerAddr) -> NodeConfig {
             self_role: Role::ReadWrite,
             case_insensitive: None,
             ignore: vec![],
+            keep_versions_days: 30,
+            max_delete_percent: 50,
         }],
         peers: vec![peer],
         scan_interval: Duration::from_millis(300),

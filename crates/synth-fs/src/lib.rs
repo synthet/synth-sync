@@ -284,6 +284,108 @@ pub fn disk_collision(root: &Path, p: &RelPath) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// How [`preserve_version`] keeps the old content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preserve {
+    /// The file is about to be deleted: move it into the versions area.
+    Move,
+    /// The file is about to be replaced by an atomic rename: keep a hard link (or a copy where
+    /// links are unsupported), so the target path holds the old file until the rename.
+    Link,
+}
+
+/// Keep the current content of `p` in `.synth/versions/` ([S-TB-5]). Returns the version path,
+/// or `None` if there is no regular file at `p`. The version is named
+/// `<dirs>/<stem>~<YYYYMMDD-HHMMSS>[-n]<.ext>` (UTC); an existing name is never overwritten.
+pub fn preserve_version(
+    root: &Path,
+    p: &RelPath,
+    now_secs: u64,
+    how: Preserve,
+) -> Result<Option<PathBuf>> {
+    let src = safe_target(root, p)?;
+    match fs::symlink_metadata(&src) {
+        Ok(md) if md.file_type().is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let ts = synth_core::conflict::format_utc(now_secs as i64 * 1_000_000_000);
+    let mut dir = root.join(RESERVED_DIR).join(VERSIONS_DIR);
+    if let Some(parent) = p.parent() {
+        for c in parent.components() {
+            dir.push(c);
+        }
+    }
+    fs::create_dir_all(&dir)?;
+    let name = p.file_name();
+    let mut dst = dir.join(version_file_name(name, &ts));
+    let mut n = 1;
+    while fs::symlink_metadata(&dst).is_ok() {
+        dst = dir.join(version_file_name(name, &format!("{ts}-{n}")));
+        n += 1;
+    }
+    match how {
+        Preserve::Move => {
+            fs::rename(&src, &dst).with_context(|| format!("move {} to versions", src.display()))?
+        }
+        Preserve::Link => {
+            if fs::hard_link(&src, &dst).is_err() {
+                fs::copy(&src, &dst)
+                    .with_context(|| format!("copy {} to versions", src.display()))?;
+            }
+        }
+    }
+    Ok(Some(dst))
+}
+
+const VERSIONS_DIR: &str = "versions";
+
+fn version_file_name(name: &str, ts: &str) -> String {
+    match name.rfind('.') {
+        Some(i) if i > 0 => format!("{}~{ts}{}", &name[..i], &name[i..]),
+        _ => format!("{name}~{ts}"),
+    }
+}
+
+/// The timestamp a version file name carries, in Unix seconds.
+fn version_time(name: &str) -> Option<i64> {
+    let i = name.rfind('~')?;
+    synth_core::conflict::parse_utc(name.get(i + 1..i + 16)?)
+}
+
+/// Delete versions whose timestamp is older than `cutoff_secs` (Unix seconds) and prune empty
+/// directories ([S-TB-5]). Files whose names carry no version timestamp are left alone.
+pub fn sweep_versions(root: &Path, cutoff_secs: u64) -> Result<usize> {
+    let base = root.join(RESERVED_DIR).join(VERSIONS_DIR);
+    if !base.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for ent in walkdir::WalkDir::new(&base)
+        .follow_links(false)
+        .contents_first(true)
+        .min_depth(1)
+    {
+        let Ok(ent) = ent else { continue };
+        let ft = ent.file_type();
+        if ft.is_file() {
+            let old = ent
+                .file_name()
+                .to_str()
+                .and_then(version_time)
+                .is_some_and(|t| t < cutoff_secs as i64);
+            if old {
+                fs::remove_file(ent.path())?;
+                removed += 1;
+            }
+        } else if ft.is_dir() {
+            let _ = fs::remove_dir(ent.path()); // succeeds only when empty
+        }
+    }
+    Ok(removed)
+}
+
 /// Staging area for downloads ([S-CT-5]).
 pub fn part_path(root: &Path, hash: &[u8; 32]) -> Result<PathBuf> {
     let dir = root.join(RESERVED_DIR).join("tmp");
@@ -589,6 +691,66 @@ mod tests {
         write_block(&dst, 0, &read_block(&src, 0).unwrap()).unwrap();
         assert_eq!(verified_blocks(&dst, &blocks), vec![true, true]);
         assert_eq!(fs::read(&dst).unwrap(), data);
+    }
+
+    // [S-TB-5]
+    #[test]
+    fn preserve_version_names_and_link_survives_replace() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        fs::create_dir_all(r.join(".synth")).unwrap();
+        fs::create_dir_all(r.join("docs")).unwrap();
+        fs::write(r.join("docs/report.txt"), b"old").unwrap();
+        let now = 1_795_873_507; // 2026-11-28T13:45:07Z
+        let v = preserve_version(r, &rp("docs/report.txt"), now, Preserve::Link)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v, r.join(".synth/versions/docs/report~20261128-134507.txt"));
+        // The replace that follows a Link must not change the kept version.
+        let staged = part_path(r, &[9; 32]).unwrap();
+        fs::write(&staged, b"new").unwrap();
+        install_file(r, &rp("docs/report.txt"), &staged, 0).unwrap();
+        assert_eq!(fs::read(r.join("docs/report.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(&v).unwrap(), b"old");
+        // Same second again: a distinct name, never an overwrite.
+        let v2 = preserve_version(r, &rp("docs/report.txt"), now, Preserve::Move)
+            .unwrap()
+            .unwrap();
+        assert_ne!(v2, v);
+        assert_eq!(fs::read(&v2).unwrap(), b"new");
+        assert!(!r.join("docs/report.txt").exists());
+        assert!(
+            preserve_version(r, &rp("docs/absent"), now, Preserve::Move)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // [S-TB-5]
+    #[test]
+    fn sweep_respects_retention() {
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join(".synth/versions/a");
+        fs::create_dir_all(&v).unwrap();
+        fs::write(v.join("old~20200101-000000.txt"), b"o").unwrap();
+        fs::write(v.join("new~20261128-134507.txt"), b"n").unwrap();
+        fs::write(v.join("Makefile~20200101-000000"), b"o").unwrap();
+        fs::write(v.join("unrelated.txt"), b"u").unwrap();
+        fs::create_dir_all(d.path().join(".synth/versions/empty/old")).unwrap();
+        fs::write(
+            d.path().join(".synth/versions/empty/old/x~20200101-000000"),
+            b"o",
+        )
+        .unwrap();
+        let cutoff = 1_795_000_000; // 2026-11-18
+        assert_eq!(sweep_versions(d.path(), cutoff).unwrap(), 3);
+        let mut left: Vec<_> = fs::read_dir(&v)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["new~20261128-134507.txt", "unrelated.txt"]);
+        assert!(!d.path().join(".synth/versions/empty").exists());
     }
 
     #[test]

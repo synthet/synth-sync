@@ -11,6 +11,8 @@ use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig};
 use synth_transport::{PeerAddr, Transport};
 use synth_transport_iroh::{IrohOptions, IrohTransport, device_id_for, generate_secret};
 
+mod keyacl;
+
 #[derive(Parser)]
 #[command(
     name = "synth-sync",
@@ -46,6 +48,8 @@ enum Cmd {
     Share(ShareCmd),
     #[command(subcommand)]
     Peer(PeerCmd),
+    #[command(subcommand)]
+    Key(KeyCmd),
     /// Configure a user-operated relay (self-hosted iroh-relay URL).
     RelayAdd { url: String },
     /// Run the sync daemon in the foreground.
@@ -75,6 +79,11 @@ enum ShareCmd {
         role: RoleArg,
     },
     List,
+    /// Let deletions held by the mass-deletion guard proceed ([S-TB-6]). Check the other
+    /// devices first: this deletes the files here too (they stay in the versions area).
+    AcceptDeletes {
+        id: String,
+    },
     /// Add ignore patterns to a share (see `specs/sync-semantics.md` [S-IG-2] for the syntax).
     /// Built-in defaults always apply. Restart the daemon to pick up changes.
     Ignore {
@@ -82,6 +91,12 @@ enum ShareCmd {
         #[arg(required = true)]
         patterns: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Restrict secret.key to this user (Windows: plus SYSTEM and Administrators).
+    Protect,
 }
 
 #[derive(Subcommand)]
@@ -201,11 +216,8 @@ async fn main() -> Result<()> {
             let secret = generate_secret();
             let key = home.join("secret.key");
             std::fs::write(&key, hex::encode(secret))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
-            }
+            keyacl::restrict(&key)?;
+            keyacl::verify(&key)?;
             let id = device_id_for(&secret);
             save(
                 &home,
@@ -222,6 +234,12 @@ async fn main() -> Result<()> {
             println!("{id}");
         }
         Cmd::Id => println!("{}", load(&home)?.device_id),
+        Cmd::Key(KeyCmd::Protect) => {
+            let key = home.join("secret.key");
+            keyacl::restrict(&key)?;
+            keyacl::verify(&key)?;
+            println!("{} restricted", key.display());
+        }
         Cmd::Share(ShareCmd::Create { path }) => {
             let mut c = load(&home)?;
             let id = ShareId::random();
@@ -232,6 +250,8 @@ async fn main() -> Result<()> {
                 self_role: Role::ReadWrite,
                 case_insensitive: None,
                 ignore: vec![],
+                keep_versions_days: 30,
+                max_delete_percent: 50,
             });
             save(&home, &c)?;
             println!("{id}");
@@ -249,6 +269,8 @@ async fn main() -> Result<()> {
                 self_role: role.into(),
                 case_insensitive: None,
                 ignore: vec![],
+                keep_versions_days: 30,
+                max_delete_percent: 50,
             });
             save(&home, &c)?;
         }
@@ -263,6 +285,12 @@ async fn main() -> Result<()> {
                     s.ignore
                 );
             }
+        }
+        Cmd::Share(ShareCmd::AcceptDeletes { id }) => {
+            let id: ShareId = id.parse()?;
+            let store = synth_store::Store::open(&home.join("index.db"))?;
+            synth_engine::accept_held_deletes(&store, &id)?;
+            println!("accepted; the running daemon applies the deletions on its next pull pass");
         }
         Cmd::Share(ShareCmd::Ignore { id, patterns }) => {
             let mut c = load(&home)?;
@@ -335,6 +363,7 @@ async fn main() -> Result<()> {
 
 async fn daemon(home: &Path, status_every: u64) -> Result<()> {
     let c = load(home)?;
+    keyacl::verify(&home.join("secret.key"))?;
     let secret = load_secret(home)?;
     if device_id_for(&secret) != c.device_id {
         bail!("secret.key does not match config device_id");
@@ -391,10 +420,16 @@ fn status(home: &Path, json: bool) -> Result<()> {
         let live: Vec<_> = entries.iter().filter(|e| !e.deleted).collect();
         let bytes: u64 = live.iter().map(|e| e.size).sum();
         let blocked = store.blocked(&s.id)?;
+        let problems = store.local_problems(&s.id)?;
+        let detached = synth_fs::check_share_root(&s.root)
+            .err()
+            .map(|e| format!("{e:#}"));
         out.push(serde_json::json!({
             "share": s.id.to_string(), "root": s.root, "role": format!("{:?}", s.self_role),
+            "attached": detached.is_none(), "detached": detached,
             "live_entries": live.len(), "tombstones": entries.len() - live.len(), "bytes": bytes,
-            "blocked": blocked,
+            "blocked": blocked, "problems": problems,
+            "held_deletes": synth_engine::held_reason(&store, &s.id)?,
         }));
     }
     if json {
@@ -402,9 +437,22 @@ fn status(home: &Path, json: bool) -> Result<()> {
     } else {
         for o in out {
             println!(
-                "{} {} live={} tombstones={} bytes={} blocked={}",
-                o["share"], o["root"], o["live_entries"], o["tombstones"], o["bytes"], o["blocked"]
+                "{} {} attached={} live={} tombstones={} bytes={} blocked={} problems={}",
+                o["share"],
+                o["root"],
+                o["attached"],
+                o["live_entries"],
+                o["tombstones"],
+                o["bytes"],
+                o["blocked"],
+                o["problems"]
             );
+            if let Some(why) = o["detached"].as_str() {
+                println!("  detached: {why}");
+            }
+            if let Some(why) = o["held_deletes"].as_str() {
+                println!("  held: {why}");
+            }
         }
     }
     Ok(())

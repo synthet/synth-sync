@@ -74,9 +74,11 @@ pub(crate) async fn scan_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()
         let ignore = inner2.shares[&share].ignore.clone();
         let (items, skipped) = synth_fs::walk(&root, &ignore)?;
         let mut uncertain: Vec<RelPath> = Vec::new();
+        let mut problems: Vec<(String, String)> = Vec::new();
         for s in skipped {
             match s.uncertain {
                 Some(p) => {
+                    problems.push((p.to_string(), s.reason.clone()));
                     tracing::warn!(
                         "cannot read {}, keeping its index entries: {}",
                         s.path.display(),
@@ -96,7 +98,10 @@ pub(crate) async fn scan_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()
                 Ok(None) => {}
                 // Locked by another program, no permission, changing under us: skip it this
                 // pass. It is in `seen`, so its existing entry is kept, not tombstoned.
-                Err(e) => tracing::warn!(path = %item.path, "cannot read, will retry: {e:#}"),
+                Err(e) => {
+                    tracing::warn!(path = %item.path, "cannot read, will retry: {e:#}");
+                    problems.push((item.path.to_string(), format!("{e:#}")));
+                }
             }
         }
         let all = inner2.store().list(&share)?;
@@ -118,6 +123,7 @@ pub(crate) async fn scan_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()
                 inner2.put_local(&share, &l.tombstone(inner2.me, synth_fs::now_secs()))?;
             }
         }
+        inner2.store().replace_local_problems(&share, &problems)?;
         Ok(())
     })
     .await??;

@@ -72,6 +72,10 @@ Exit: an edit on each device reaches the other two, and a laptop sleep/wake cycl
 
 ### Phase 1: must have before any real data (blocks the trial)
 
+*Status 2026-11-29: P1.1–P1.4 implemented and tested ([S-TB-5], [S-SM-5] reporting, key ACL,
+[S-TB-6]). Phase 0.5 ran between two of the three devices on the LAN: two-way sync, a 5 MB
+file with matching hash, edits in about 10 s (the scan interval).*
+
 - **P1.1 Versions area ([S-TB-5]).** Before sync deletes or overwrites a local file (remote
   tombstone, remote newer version, receive-only revert), move it to
   `.synth/versions/<path>~<YYYYMMDD-HHMMSS>` instead of unlinking it. Retention defaults to

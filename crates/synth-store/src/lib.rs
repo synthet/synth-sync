@@ -5,6 +5,7 @@
 //! * `remote`: the latest entry received from each peer, with a `dirty` flag the puller clears
 //!   once the row has been reconciled.
 //! * `blocked`: paths that could not be applied ([S-SM-3]).
+//! * `local_problems`: paths the last scan could not read or list ([S-SM-5]).
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -29,6 +30,9 @@ CREATE TABLE IF NOT EXISTS remote (
     PRIMARY KEY (share, peer, path));
 CREATE INDEX IF NOT EXISTS remote_dirty ON remote (share, dirty);
 CREATE TABLE IF NOT EXISTS blocked (
+    share BLOB NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY (share, path));
+CREATE TABLE IF NOT EXISTS local_problems (
     share BLOB NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL,
     PRIMARY KEY (share, path));
 "#;
@@ -62,6 +66,11 @@ impl Store {
             .conn
             .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
             .optional()?)
+    }
+
+    pub fn meta_delete(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key=?1", [key])?;
+        Ok(())
     }
 
     pub fn meta_set(&self, key: &str, value: &[u8]) -> Result<()> {
@@ -149,6 +158,34 @@ impl Store {
             Ok((s, dec(&b)?))
         })
         .collect()
+    }
+
+    /// Replace the scan problems recorded for `share` ([S-SM-5]).
+    pub fn replace_local_problems(
+        &mut self,
+        share: &ShareId,
+        problems: &[(String, String)],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM local_problems WHERE share=?1", [&share.0[..]])?;
+        {
+            let mut st = tx.prepare(
+                "INSERT OR REPLACE INTO local_problems(share,path,reason) VALUES(?1,?2,?3)",
+            )?;
+            for (p, why) in problems {
+                st.execute(params![&share.0[..], p, why])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn local_problems(&self, share: &ShareId) -> Result<Vec<(String, String)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path, reason FROM local_problems WHERE share=?1 ORDER BY path")?;
+        let rows = st.query_map([&share.0[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn max_seq(&self) -> Result<i64> {
