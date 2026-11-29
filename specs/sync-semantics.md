@@ -1,0 +1,220 @@
+# Synth Sync — Synchronization Semantics
+
+**Status:** Draft 0.1 (normative for the Phase 1 spike; marked items are future work)
+**Scope:** How devices agree on the contents of a shared folder ("share"): versions,
+conflicts, deletions, permissions, filenames, and on-disk installation.
+
+Rules are tagged `[S-<area>-<n>]`. Tests in the workspace cite these tags so each rule has
+an executable check. **MUST/SHOULD/MAY** follow RFC 2119. Items marked *(spike)* describe
+what the Phase 1 implementation does where it is intentionally simpler than the target.
+
+---
+
+## 1. Terms
+
+| Term | Meaning |
+|---|---|
+| Device | An installation with a long-lived Ed25519 key. Its **DeviceId** is the 32-byte public key (the Iroh `EndpointId` when Iroh is the transport). |
+| Short id | First 8 bytes of the DeviceId, big-endian `u64`. Used as the version-vector key. |
+| Share | A folder synchronized between a set of devices, identified by a random 128-bit **ShareId**. |
+| Member | A device authorized for a share, with role `ReadWrite` or `ReadOnly`. |
+| Entry | Metadata for one path in a share: kind, version vector, size, mtime, content hash, block hashes, deleted flag. |
+| Local index | A device's entries for its own disk state (including entries it adopted from peers). |
+| Remote index | The latest entries a device has received from each peer. |
+
+## 2. State machine for a single path
+
+Each path on each device is in exactly one state:
+
+```text
+           scan sees change                remote dominates
+  ┌──────────┐ ─────────────▶ ┌─────────┐ ◀──────────────── (any)
+  │ InSync   │                │ Changed │
+  └──────────┘ ◀───────────── └─────────┘
+       ▲  ▲      index sent          │
+       │  │                          │ remote concurrent
+       │  │   install verified       ▼
+       │  └──────────────────── ┌──────────┐
+       │                        │ Conflict │── loser preserved as conflict copy
+       │                        └──────────┘
+       │      fetch complete + verified
+       └────────────────────── ┌─────────┐
+                               │ Needed  │◀── remote dominates local
+                               └─────────┘
+                                   │ invalid name / collision
+                                   ▼
+                               ┌─────────┐
+                               │ Blocked │  surfaced to user, no disk change
+                               └─────────┘
+```
+
+- **[S-SM-1]** A device MUST NOT modify a path on disk unless the on-disk state matches the
+  local index entry for it at the moment of the change. If it does not match, the device MUST
+  first rescan that path (which may turn an update into a conflict).
+- **[S-SM-2]** Filesystem watcher events are hints only. A full scan MUST run at startup and
+  periodically; correctness MUST NOT depend on watcher delivery.
+- **[S-SM-3]** `Blocked` paths are reported via status/API and retried on the next pull pass;
+  they are never silently dropped.
+
+## 3. Version vectors
+
+- **[S-VV-1]** Every entry carries a version vector `VV: ShortId → u64`. Absent keys are 0.
+- **[S-VV-2]** Comparison: `a ≤ b` iff `a[k] ≤ b[k]` for all `k`. Outcomes: `Equal`,
+  `Greater` (a dominates), `Less`, `Concurrent`. This is a partial order.
+- **[S-VV-3]** When device `d` records a local change, it sets
+  `VV[d] := max(VV[d] + 1, unix_seconds_now)`. Using wall-clock as a floor means a device whose
+  database was lost does not reuse old counters and accidentally produce "older" versions.
+  Clock skew can only make counters larger, never break ordering.
+- **[S-VV-4]** `merge(a, b)[k] = max(a[k], b[k])`. Merge is commutative, associative, idempotent.
+- **[S-VV-5]** *(future)* Pruning: entries for devices removed from the share (section 7) MAY be
+  dropped from vectors once every remaining member has acknowledged an index sequence that
+  includes the removal. Vectors MUST NOT be pruned otherwise.
+
+## 4. Reconciliation
+
+Let `L` be the local entry for a path (possibly absent) and `R` a remote entry from an
+authorized `ReadWrite` member.
+
+| `cmp(R.vv, L.vv)` | Action |
+|---|---|
+| `L` absent | Adopt `R` (fetch content unless deleted/dir). |
+| `Less` or `Equal` | Nothing. |
+| `Greater` | Adopt `R` (subject to [S-SM-1]). |
+| `Concurrent` | Conflict resolution below. |
+
+- **[S-RC-1]** Two concurrent entries with identical observable content (same kind, deleted
+  flag, and content hash) are **not** a conflict: the device adopts `merge(L.vv, R.vv)`.
+- **[S-RC-2]** Otherwise the winner is chosen by a deterministic rule evaluated identically on
+  every device, so all devices pick the same winner without communicating:
+  1. A non-deleted entry beats a deleted one (data is never lost to a concurrent delete).
+  2. A directory beats a file (a directory may contain other synced data).
+  3. Larger `mtime` wins.
+  4. Larger `modified_by` DeviceId wins (tie-break).
+- **[S-RC-3]** The resolved entry has the winner's content and `vv = merge(L.vv, R.vv)`. It is
+  not incremented, so every device that resolves the same pair computes an identical entry and
+  the system converges without further round trips.
+- **[S-RC-4]** If the **loser** is a non-deleted file whose content this device holds on disk,
+  the device MUST rename it to a conflict copy before installing the winner:
+  `<stem>.sync-conflict-<YYYYMMDD-HHMMSS>-<SHORTID>.<ext>` where the timestamp is the loser's
+  mtime (UTC) and `SHORTID` is the first 7 base32 characters of the loser's `modified_by`.
+  Because the name is derived only from the loser entry, two devices holding the same loser
+  create the same conflict path with the same content, which then merges by [S-RC-1].
+- **[S-RC-5]** The conflict copy is a new ordinary file, scanned and synced normally.
+- **[S-RC-6]** Content is never merged automatically. *(future)* Per-type merge plugins MAY be
+  added for text/structured formats.
+
+## 5. Deletions and tombstones
+
+- **[S-TB-1]** Deleting a file creates a tombstone entry (`deleted = true`) with an incremented
+  vector. Rows are never removed on delete; otherwise a returning offline peer would resurrect
+  the file.
+- **[S-TB-2]** A remote tombstone that dominates the local entry deletes the local file.
+  Directories are deleted only when empty after child deletions are applied; deletions run
+  deepest path first, creations shallowest first.
+- **[S-TB-3]** A non-empty directory that a peer deleted, but that still holds local unsynced
+  files, is rescanned and re-created (its vector is incremented), so the local files survive.
+- **[S-TB-4]** *(future)* Tombstone garbage collection: a tombstone MAY be purged only after
+  every current member has acknowledged a local sequence number at or beyond the tombstone's
+  sequence **and** an administrator retention window (default 30 days) has elapsed. A
+  "forget device" action removes a member from the acknowledgement set. *(spike: tombstones
+  are kept forever.)*
+- **[S-TB-5]** *(P1)* Files deleted or replaced by sync SHOULD be moved to a per-share
+  versions area (`.synth/versions/`) with a retention policy, since sync is not backup.
+
+## 6. Content, blocks and installation
+
+- **[S-CT-1]** File content is identified by BLAKE3 of the whole file. Entries also carry a
+  BLAKE3 hash per fixed 1 MiB block (the final block may be shorter).
+- **[S-CT-2]** A receiver fetches blocks by `(share, content_hash, block_index)`. A peer serves a
+  block only if its current on-disk file for that entry still has that content hash; otherwise
+  it answers `Unavailable` and the receiver tries another peer or retries later.
+- **[S-CT-3]** Every received block is verified against its block hash before being written. The
+  assembled file is verified against the content hash before installation.
+- **[S-CT-4]** Blocks already present locally (same index and hash in the existing local
+  file, or already verified in a partial download) MUST NOT be re-fetched. This makes small
+  edits to large files cheap and makes interrupted transfers resumable.
+- **[S-CT-5]** Installation: write to `<share>/.synth/tmp/<content_hash>.part`, verify, fsync,
+  set mtime, atomically rename onto the target path, fsync the parent directory, then
+  commit the index row. If the process crashes after the rename but before the commit, the next
+  scan finds a file whose hash equals the wanted entry and records it without re-transfer.
+- **[S-CT-6]** The `.synth` directory at the share root is reserved: it is never scanned, synced
+  or accepted from the wire.
+
+## 7. Membership and authorization
+
+### 7.1 Target model (signed ACL)
+
+- **[S-AC-1]** Each share has an **owner set** of devices allowed to change membership. The
+  creator is the initial owner.
+- **[S-AC-2]** Membership is a replicated, signed log: each record `{share, seq, device,
+  role | removed, signer, signature}` is valid only if `signer` was an owner at the previous
+  record. Concurrent records from different owners are ordered by `(seq, signer)`; a removal
+  beats an addition of the same device at the same `seq` (fail closed).
+- **[S-AC-3]** Revoking a device prevents future protocol operations once peers learn the
+  revocation. It cannot recall data already downloaded. For encrypted untrusted replicas a
+  revocation MUST rotate the share data key for future content.
+- **[S-AC-4]** Device introduction: an invitation is a signed capability
+  `{share, role, expiry, inviter, peer hints, nonce, sig}` from an owner. A device presenting a
+  valid unexpired invitation is admitted by any online member, which appends the membership
+  record on the owner's behalf only if the invitation was signed by an owner. Peers that were
+  offline learn the new member from the replicated log, not from the new device's claim.
+
+### 7.2 Enforcement (both models)
+
+- **[S-AC-5]** A connection from a device that is not a member of any share in common MUST
+  receive no index data and no blocks. The connection is closed.
+- **[S-AC-6]** Index entries received from a `ReadOnly` member MUST be ignored for
+  reconciliation by every other device. Read-only enforcement does not depend on the read-only
+  device's own software behaving.
+- **[S-AC-7]** A device whose own role is `ReadOnly` ("receive-only") scans local edits but
+  never advertises them. When a remote update arrives for a locally edited path, the local
+  file is preserved as a conflict copy and the remote version is installed. *(future)* a
+  "revert local changes" action.
+- *(spike)* Membership is static per-device configuration (like Syncthing's device list); the
+  signed log of 7.1 is not implemented.
+
+## 8. Filenames and paths
+
+- **[S-PA-1]** Wire paths are relative, `/`-separated, UTF-8, NFC-normalized. They MUST NOT
+  be empty, absolute, or contain empty, `.`, `..` components, NUL, or a leading `.synth`
+  component. Invalid wire paths are rejected and the entry is ignored.
+- **[S-PA-2]** A device MUST NOT write outside the share root. Before writing, every existing
+  ancestor of the target inside the root MUST be a real directory (not a symlink or reparse
+  point). *(future)* use `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux and
+  handle-relative APIs elsewhere to close the check-then-use race.
+- **[S-PA-3]** Each path has a **collision key**: NFC → Unicode lowercase. Before creating a
+  path, a device MUST check for a live entry or on-disk name with the same collision key but
+  a different path. If one exists, the new path is `Blocked` (not overwritten, not mangled).
+  Policy choice: *skip object and report*. Rejecting the whole share or mangling names were
+  considered and rejected as more surprising.
+- **[S-PA-4]** Names unrepresentable on the local platform (on Windows: reserved device names
+  `CON, PRN, AUX, NUL, COM1–9, LPT1–9`, trailing dot or space, `<>:"\|?*`, `\`, control
+  characters) are `Blocked` on that device only; other devices still sync them.
+- **[S-PA-5]** Symlinks: default policy is *ignore* (not scanned, not synced). *(future)*
+  per-share *preserve* policy storing the link target as data, never followed.
+- **[S-PA-6]** Renames are a delete of the old path plus a create of the new path. Content
+  addressing means the receiver can satisfy the create from blocks it already holds locally
+  *(future: lookup by block hash across the share, not only the same path)*.
+
+## 9. Index exchange
+
+- **[S-IX-1]** Every local entry change gets a new, strictly increasing local sequence number.
+- **[S-IX-2]** On connect, a device sends its full local index for each share the peer is a
+  member of; afterwards it sends only entries with a sequence greater than the last one sent on
+  that connection. *(future)* persist per-peer acknowledged sequences to avoid full resends.
+- **[S-IX-3]** Devices forward adopted entries (their local index includes them), so changes
+  propagate over multiple hops (A→B→C) without A and C connecting.
+- **[S-IX-4]** When two connections exist between the same pair of devices, both keep the one
+  dialed by the device with the smaller DeviceId and close the other.
+
+## 10. Open decisions
+
+| # | Question | Current position |
+|---|---|---|
+| 1 | Symmetric multi-writer vs owner roles for data | Symmetric for data; owners only for membership ([S-AC-1]). |
+| 2 | Automatic tombstone expiry | Only via [S-TB-4]; never purely time-based. |
+| 3 | Case collision policy | Skip and report ([S-PA-3]). |
+| 4 | Revocation requires key rotation | Only for encrypted untrusted replicas ([S-AC-3]). |
+| 5 | Virtual files influence protocol now? | Partly: block-level fetch by hash ([S-CT-2]) is what on-demand placeholders need; no other protocol change planned. |
+| 6 | Deterministic vs randomized encryption for untrusted replicas | Undecided; affects dedup. |
+| 7 | Wire encoding | Spike uses postcard (serde) with a 4-byte length prefix and a protocol version in `Hello`. Protobuf remains an option before 1.0. |
