@@ -1,14 +1,82 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Transport abstraction: authenticated, encrypted, multiplexed connections addressed by
+//! [`DeviceId`]. Implementations: [`memory`] (tests) and `synth-transport-iroh`.
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use synth_core::protocol::{self, Message, MAX_FRAME};
+use synth_core::DeviceId;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub mod memory;
+
+pub type SendHalf = Box<dyn AsyncWrite + Send + Unpin>;
+pub type RecvHalf = Box<dyn AsyncRead + Send + Unpin>;
+
+/// How to reach a peer. Addresses are hints; identity is always verified by the transport.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAddr {
+    pub id: DeviceId,
+    pub addrs: Vec<SocketAddr>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[async_trait]
+pub trait Connection: Send + Sync {
+    /// Cryptographically authenticated identity of the remote device.
+    fn remote_id(&self) -> DeviceId;
+    async fn open_bi(&self) -> Result<(SendHalf, RecvHalf)>;
+    async fn accept_bi(&self) -> Result<(SendHalf, RecvHalf)>;
+    /// Resolves when the connection is closed by either side.
+    async fn closed(&self);
+    fn close(&self);
+    /// Path description for status output, e.g. "memory", "direct 192.0.2.1:22000".
+    fn path_kind(&self) -> String;
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+#[async_trait]
+pub trait Transport: Send + Sync {
+    fn local_id(&self) -> DeviceId;
+    async fn connect(&self, peer: &PeerAddr) -> Result<Arc<dyn Connection>>;
+    /// Next authenticated incoming connection; `None` once the transport is closed.
+    async fn accept(&self) -> Option<Arc<dyn Connection>>;
+    fn local_addrs(&self) -> Vec<SocketAddr>;
+    async fn close(&self);
+}
+
+/// Write one length-prefixed message.
+pub async fn write_msg(w: &mut SendHalf, m: &Message) -> Result<()> {
+    let b = protocol::encode(m);
+    if b.len() > MAX_FRAME {
+        bail!("frame too large: {}", b.len());
     }
+    w.write_all(&(b.len() as u32).to_be_bytes()).await?;
+    w.write_all(&b).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+/// Read one length-prefixed message. `Ok(None)` on clean end of stream.
+pub async fn read_msg(r: &mut RecvHalf) -> Result<Option<Message>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let n = u32::from_be_bytes(len) as usize;
+    if n > MAX_FRAME {
+        bail!("frame too large: {n}");
+    }
+    let mut buf = vec![0u8; n];
+    r.read_exact(&mut buf).await?;
+    Ok(Some(protocol::decode(&buf)?))
+}
+
+/// Write raw bytes as a frame (tests use this to send malformed messages).
+pub async fn write_raw_frame(w: &mut SendHalf, b: &[u8]) -> Result<()> {
+    w.write_all(&(b.len() as u32).to_be_bytes()).await?;
+    w.write_all(b).await?;
+    w.flush().await?;
+    Ok(())
 }

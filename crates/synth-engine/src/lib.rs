@@ -1,14 +1,274 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! The Synth Sync node: scanning, index exchange, pulling and serving blocks.
+//! Rule tags refer to `specs/sync-semantics.md`.
+// Nested `if`s are kept where each condition maps to a distinct spec rule.
+#![allow(clippy::collapsible_if, clippy::collapsible_match)]
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use synth_core::{DeviceId, FileEntry, RelPath, ShareId};
+use synth_store::Store;
+use synth_transport::{Connection, PeerAddr, Transport};
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinSet;
+
+mod net;
+mod pull;
+mod scan;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    ReadWrite,
+    ReadOnly,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Member {
+    pub device: DeviceId,
+    pub role: Role,
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShareConfig {
+    pub id: ShareId,
+    pub root: PathBuf,
+    /// Other devices of this share (static membership, see spec 7.2 *(spike)*).
+    pub members: Vec<Member>,
+    pub self_role: Role,
+    /// Force case-insensitive collision checks; `None` = probe the filesystem ([S-PA-3]).
+    #[serde(default)]
+    pub case_insensitive: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeConfig {
+    pub name: String,
+    pub db_path: PathBuf,
+    pub shares: Vec<ShareConfig>,
+    pub peers: Vec<PeerAddr>,
+    #[serde(with = "secs")]
+    pub scan_interval: Duration,
+    #[serde(with = "secs")]
+    pub dial_interval: Duration,
+    #[serde(with = "secs")]
+    pub pull_interval: Duration,
+}
+
+mod secs {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f64(d.as_secs_f64())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        Ok(Duration::from_secs_f64(f64::deserialize(d)?))
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub blocks_fetched: AtomicU64,
+    pub blocks_reused: AtomicU64,
+    pub blocks_served: AtomicU64,
+    pub requests_denied: AtomicU64,
+    pub conflicts: AtomicU64,
+    pub ignored_readonly: AtomicU64,
+    pub rejected_connections: AtomicU64,
+}
+
+impl Stats {
+    pub fn get(c: &AtomicU64) -> u64 {
+        c.load(AtomicOrdering::Relaxed)
+    }
+    fn inc(c: &AtomicU64) {
+        c.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
+struct ConnHandle {
+    conn: Arc<dyn Connection>,
+    dialer: DeviceId,
+    serial: u64,
+}
+
+struct ShareRt {
+    cfg: ShareConfig,
+    lock: tokio::sync::Mutex<()>,
+    case_insensitive: bool,
+}
+
+pub(crate) struct Inner {
+    me: DeviceId,
+    cfg: NodeConfig,
+    transport: Arc<dyn Transport>,
+    store: Mutex<Store>,
+    shares: HashMap<ShareId, ShareRt>,
+    conns: Mutex<HashMap<DeviceId, ConnHandle>>,
+    conn_serial: AtomicU64,
+    seq_tx: watch::Sender<i64>,
+    pull_notify: Notify,
+    scan_notify: Notify,
+    tasks: Mutex<JoinSet<()>>,
+    pub stats: Stats,
+}
+
+/// A running node. Cheap to clone.
+#[derive(Clone)]
+pub struct Node(Arc<Inner>);
+
+impl Inner {
+    fn store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().expect("store mutex poisoned")
+    }
+
+    /// Persist a local entry and notify index senders ([S-IX-1]).
+    fn put_local(&self, share: &ShareId, e: &FileEntry) -> Result<()> {
+        let seq = self.store().put(share, e)?;
+        self.seq_tx.send_replace(seq);
+        Ok(())
+    }
+
+    fn role_of(&self, share: &ShareId, peer: &DeviceId) -> Option<Role> {
+        self.shares.get(share)?.cfg.members.iter().find(|m| &m.device == peer).map(|m| m.role)
+    }
+
+    fn shares_with(&self, peer: &DeviceId) -> Vec<ShareId> {
+        let mut v: Vec<ShareId> = self
+            .shares
+            .values()
+            .filter(|s| s.cfg.members.iter().any(|m| &m.device == peer))
+            .map(|s| s.cfg.id)
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn spawn<F: std::future::Future<Output = ()> + Send + 'static>(&self, f: F) {
+        self.tasks.lock().unwrap().spawn(f);
+    }
+
+    fn conn_to(&self, peer: &DeviceId) -> Option<Arc<dyn Connection>> {
+        self.conns.lock().unwrap().get(peer).map(|h| h.conn.clone())
+    }
+}
+
+fn probe_case_insensitive(root: &std::path::Path) -> bool {
+    let dir = root.join(synth_core::path::RESERVED_DIR);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return true; // fail safe: do the stricter check
+    }
+    let upper = dir.join("CaseProbe");
+    if std::fs::write(&upper, b"").is_err() {
+        return true;
+    }
+    let ci = dir.join("caseprobe").exists();
+    let _ = std::fs::remove_file(&upper);
+    ci
+}
+
+impl Node {
+    pub async fn start(cfg: NodeConfig, transport: Arc<dyn Transport>) -> Result<Node> {
+        let me = transport.local_id();
+        if let Some(parent) = cfg.db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let store = Store::open(&cfg.db_path).context("open index")?;
+        // Re-evaluate every remote row after restart: retries anything left half done.
+        let mut shares = HashMap::new();
+        for s in &cfg.shares {
+            std::fs::create_dir_all(&s.root).with_context(|| format!("create {}", s.root.display()))?;
+            store.mark_all_remote_dirty(&s.id)?;
+            let ci = s.case_insensitive.unwrap_or_else(|| probe_case_insensitive(&s.root));
+            shares.insert(s.id, ShareRt { cfg: s.clone(), lock: tokio::sync::Mutex::new(()), case_insensitive: ci });
+        }
+        let seq = store.max_seq()?;
+        let inner = Arc::new(Inner {
+            me,
+            cfg,
+            transport,
+            store: Mutex::new(store),
+            shares,
+            conns: Mutex::new(HashMap::new()),
+            conn_serial: AtomicU64::new(0),
+            seq_tx: watch::channel(seq).0,
+            pull_notify: Notify::new(),
+            scan_notify: Notify::new(),
+            tasks: Mutex::new(JoinSet::new()),
+            stats: Stats::default(),
+        });
+        let node = Node(inner.clone());
+        // [S-SM-2] full scan at startup, before talking to anyone.
+        node.scan_now().await?;
+        inner.spawn(net::accept_loop(inner.clone()));
+        inner.spawn(net::dial_loop(inner.clone()));
+        inner.spawn(scan::scan_loop(inner.clone()));
+        inner.spawn(pull::pull_loop(inner.clone()));
+        Ok(node)
+    }
+
+    pub fn id(&self) -> DeviceId {
+        self.0.me
+    }
+
+    pub fn stats(&self) -> &Stats {
+        &self.0.stats
+    }
+
+    pub async fn scan_now(&self) -> Result<()> {
+        for id in self.0.shares.keys().copied().collect::<Vec<_>>() {
+            scan::scan_share(&self.0, &id).await?;
+        }
+        Ok(())
+    }
+
+    /// Ask the background scanner to run soon (e.g. from a filesystem watcher, [S-SM-2]).
+    pub fn request_scan(&self) {
+        self.0.scan_notify.notify_one();
+    }
+
+    pub async fn pull_now(&self) -> Result<()> {
+        for id in self.0.shares.keys().copied().collect::<Vec<_>>() {
+            pull::pull_share(&self.0, &id).await?;
+        }
+        Ok(())
+    }
+
+    pub fn entry(&self, share: &ShareId, path: &str) -> Result<Option<FileEntry>> {
+        self.0.store().get(share, &RelPath::parse(path)?)
+    }
+
+    pub fn entries(&self, share: &ShareId) -> Result<Vec<FileEntry>> {
+        self.0.store().list(share)
+    }
+
+    pub fn blocked(&self, share: &ShareId) -> Result<Vec<(String, String)>> {
+        self.0.store().blocked(share)
+    }
+
+    pub fn connected_peers(&self) -> Vec<(DeviceId, String)> {
+        let mut v: Vec<_> = self
+            .0
+            .conns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, h)| (*k, h.conn.path_kind()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    pub async fn shutdown(&self) {
+        let conns: Vec<_> = self.0.conns.lock().unwrap().drain().map(|(_, h)| h.conn).collect();
+        for c in conns {
+            c.close();
+        }
+        self.0.transport.close().await;
+        let mut tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap());
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
     }
 }

@@ -1,0 +1,111 @@
+//! Local scanning: turn disk state into versioned entries ([S-SM-2], [S-VV-3], [S-TB-1]).
+use crate::{Inner, Role};
+use anyhow::Result;
+use std::collections::HashSet;
+use std::sync::Arc;
+use synth_core::{EntryKind, FileEntry, RelPath, ShareId};
+use synth_fs::DiskItem;
+
+pub(crate) async fn scan_loop(inner: Arc<Inner>) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(inner.cfg.scan_interval) => {}
+            _ = inner.scan_notify.notified() => {}
+        }
+        for id in inner.shares.keys().copied().collect::<Vec<_>>() {
+            if let Err(e) = scan_share(&inner, &id).await {
+                tracing::warn!(share = %id, "scan failed: {e:#}");
+            }
+        }
+    }
+}
+
+/// Build the entry a scan would record for `item`, given the current local entry.
+/// Returns `None` if the item is unchanged.
+pub(crate) fn observe(inner: &Inner, root: &std::path::Path, item: &DiskItem, local: Option<&FileEntry>) -> Result<Option<FileEntry>> {
+    if let Some(l) = local {
+        if !l.deleted && l.kind == item.kind {
+            if item.kind == EntryKind::Dir {
+                return Ok(None);
+            }
+            if l.size == item.size && l.mtime_ns == item.mtime_ns {
+                return Ok(None);
+            }
+        }
+    }
+    let (size, hash, blocks) = match item.kind {
+        EntryKind::File => synth_fs::hash_file(&item.path.to_fs_path(root).map_err(anyhow::Error::msg)?)?,
+        EntryKind::Dir => (0, [0; 32], vec![]),
+    };
+    let base = local.map(|l| l.version.clone()).unwrap_or_default();
+    Ok(Some(FileEntry {
+        path: item.path.clone(),
+        kind: item.kind,
+        version: base.bumped(inner.me.short(), synth_fs::now_secs()),
+        deleted: false,
+        size,
+        mtime_ns: item.mtime_ns,
+        hash,
+        blocks,
+        modified_by: inner.me,
+    }))
+}
+
+pub(crate) async fn scan_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()> {
+    let rt = &inner.shares[share];
+    // [S-AC-7]: a receive-only device never records (and so never advertises) local edits.
+    if rt.cfg.self_role == Role::ReadOnly {
+        return Ok(());
+    }
+    let _guard = rt.lock.lock().await;
+    let root = rt.cfg.root.clone();
+    let inner2 = inner.clone();
+    let share = *share;
+    // Hashing is blocking work.
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let (items, skipped) = synth_fs::walk(&root)?;
+        for s in skipped {
+            tracing::debug!("skipped {}: {}", s.path.display(), s.reason);
+        }
+        let mut seen: HashSet<RelPath> = HashSet::new();
+        for item in &items {
+            seen.insert(item.path.clone());
+            let local = inner2.store().get(&share, &item.path)?;
+            if let Some(e) = observe(&inner2, &root, item, local.as_ref())? {
+                inner2.put_local(&share, &e)?;
+            }
+        }
+        let all = inner2.store().list(&share)?;
+        for l in all {
+            if !l.deleted && !seen.contains(&l.path) {
+                inner2.put_local(&share, &l.tombstone(inner2.me, synth_fs::now_secs()))?;
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// Rescan a single path ([S-SM-1]); returns the new local entry.
+pub(crate) fn rescan_path(inner: &Inner, share: &ShareId, path: &RelPath) -> Result<Option<FileEntry>> {
+    let root = &inner.shares[share].cfg.root;
+    let local = inner.store().get(share, path)?;
+    match synth_fs::stat(root, path)? {
+        Some(item) => {
+            if let Some(e) = observe(inner, root, &item, local.as_ref())? {
+                inner.put_local(share, &e)?;
+                return Ok(Some(e));
+            }
+            Ok(local)
+        }
+        None => match local {
+            Some(l) if !l.deleted => {
+                let t = l.tombstone(inner.me, synth_fs::now_secs());
+                inner.put_local(share, &t)?;
+                Ok(Some(t))
+            }
+            other => Ok(other),
+        },
+    }
+}

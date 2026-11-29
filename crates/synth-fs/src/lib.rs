@@ -143,11 +143,10 @@ pub fn safe_target(root: &Path, p: &RelPath) -> Result<PathBuf> {
             Err(e) => return Err(e.into()),
         }
     }
-    if let Ok(md) = fs::symlink_metadata(&target) {
-        if md.file_type().is_symlink() {
+    if let Ok(md) = fs::symlink_metadata(&target)
+        && md.file_type().is_symlink() {
             bail!("refusing to touch symlink {}", target.display());
         }
-    }
     Ok(target)
 }
 
@@ -241,11 +240,10 @@ pub fn install_file(root: &Path, p: &RelPath, staged: &Path, mtime_ns: i64) -> R
         mtime_ns.rem_euclid(1_000_000_000) as u32,
     );
     filetime::set_file_mtime(staged, ft)?;
-    if let Ok(md) = fs::symlink_metadata(&target) {
-        if md.is_dir() {
+    if let Ok(md) = fs::symlink_metadata(&target)
+        && md.is_dir() {
             bail!("{} is a directory", target.display());
         }
-    }
     fs::rename(staged, &target).with_context(|| format!("rename onto {}", target.display()))?;
     if let Some(parent) = target.parent() {
         sync_dir(parent);

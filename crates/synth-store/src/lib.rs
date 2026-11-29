@@ -18,8 +18,9 @@ const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS entries (
     share BLOB NOT NULL, path TEXT NOT NULL, seq INTEGER NOT NULL,
-    ckey TEXT NOT NULL, deleted INTEGER NOT NULL, data BLOB NOT NULL,
+    ckey TEXT NOT NULL, deleted INTEGER NOT NULL, hash BLOB NOT NULL, data BLOB NOT NULL,
     PRIMARY KEY (share, path));
+CREATE INDEX IF NOT EXISTS entries_hash ON entries (share, hash);
 CREATE INDEX IF NOT EXISTS entries_seq ON entries (share, seq);
 CREATE INDEX IF NOT EXISTS entries_ckey ON entries (share, ckey);
 CREATE TABLE IF NOT EXISTS remote (
@@ -89,9 +90,9 @@ impl Store {
         let seq = {
             let s = Store::next_seq_tx(&tx)?;
             tx.execute(
-                "INSERT INTO entries(share,path,seq,ckey,deleted,data) VALUES(?1,?2,?3,?4,?5,?6)
-                 ON CONFLICT(share,path) DO UPDATE SET seq=?3, ckey=?4, deleted=?5, data=?6",
-                params![&share.0[..], e.path.as_str(), s, e.path.collision_key(), e.deleted, enc(e)],
+                "INSERT INTO entries(share,path,seq,ckey,deleted,hash,data) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(share,path) DO UPDATE SET seq=?3, ckey=?4, deleted=?5, hash=?6, data=?7",
+                params![&share.0[..], e.path.as_str(), s, e.path.collision_key(), e.deleted, &e.hash[..], enc(e)],
             )?;
             tx.execute(
                 "DELETE FROM blocked WHERE share=?1 AND path=?2",
@@ -113,6 +114,15 @@ impl Store {
             [&next.to_be_bytes()[..]],
         )?;
         Ok(next)
+    }
+
+    /// Live local file entries with this content hash (to serve blocks, [S-CT-2]).
+    pub fn find_by_hash(&self, share: &ShareId, hash: &[u8; 32]) -> Result<Vec<FileEntry>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT data FROM entries WHERE share=?1 AND hash=?2 AND deleted=0")?;
+        let rows = st.query_map(params![&share.0[..], &hash[..]], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| dec(&b?)).collect()
     }
 
     pub fn list(&self, share: &ShareId) -> Result<Vec<FileEntry>> {
@@ -268,6 +278,8 @@ mod tests {
         let since: Vec<_> = s.since(&sh, b - 1).unwrap().into_iter().map(|(_, e)| e.path.to_string()).collect();
         assert_eq!(since, vec!["b", "a"]);
         assert_eq!(s.max_seq().unwrap(), a2);
+        assert_eq!(s.find_by_hash(&sh, &[2; 32]).unwrap().len(), 1);
+        assert!(s.find_by_hash(&sh, &[9; 32]).unwrap().is_empty());
     }
 
     // [S-PA-3]

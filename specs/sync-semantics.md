@@ -91,9 +91,16 @@ authorized `ReadWrite` member.
   2. A directory beats a file (a directory may contain other synced data).
   3. Larger `mtime` wins.
   4. Larger `modified_by` DeviceId wins (tie-break).
-- **[S-RC-3]** The resolved entry has the winner's content and `vv = merge(L.vv, R.vv)`. It is
-  not incremented, so every device that resolves the same pair computes an identical entry and
-  the system converges without further round trips.
+- **[S-RC-3]** Only the device whose local entry **loses** resolves the conflict: it preserves
+  the loser ([S-RC-4]) and records the winner's content under `vv = merge(L.vv, R.vv)` (not
+  incremented). The winning device changes nothing. Its entry is dominated by the merged one, so
+  it adopts the merged entry when it arrives, and that is a metadata-only update because the
+  content is identical.
+  *Why the winner must not merge:* a merged vector dominates the loser's vector. If the
+  winner adopted it and sent it to the loser before the loser saw the raw winning entry, the
+  loser would treat it as a plain newer version and overwrite its edit without a copy. An
+  early draft of this spike did exactly that. A 1-in-15 integration-test failure exposed it,
+  and the no-loss gossip property in `synth-core` now guards against it.
 - **[S-RC-4]** If the **loser** is a non-deleted file whose content this device holds on disk,
   the device MUST rename it to a conflict copy before installing the winner:
   `<stem>.sync-conflict-<YYYYMMDD-HHMMSS>-<SHORTID>.<ext>` where the timestamp is the loser's
@@ -188,9 +195,11 @@ authorized `ReadWrite` member.
   ancestor of the target inside the root MUST be a real directory (not a symlink or reparse
   point). *(future)* use `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux and
   handle-relative APIs elsewhere to close the check-then-use race.
-- **[S-PA-3]** Each path has a **collision key**: NFC → Unicode lowercase. Before creating a
-  path, a device MUST check for a live entry or on-disk name with the same collision key but
-  a different path. If one exists, the new path is `Blocked` (not overwritten, not mangled).
+- **[S-PA-3]** Each path has a **collision key**: NFC → Unicode lowercase. When the share's
+  filesystem is case-insensitive (detected at startup by a probe file in `.synth/`, or forced
+  by configuration), before creating a path a device MUST check for a live entry or on-disk
+  name with the same collision key but a different spelling. If one exists, the new path is
+  `Blocked` (not overwritten, not mangled). Case-sensitive filesystems store both names.
   Policy choice: *skip object and report*. Rejecting the whole share or mangling names were
   considered and rejected as more surprising.
 - **[S-PA-4]** Names unrepresentable on the local platform (on Windows: reserved device names
