@@ -93,10 +93,21 @@ syncs now, toggles **Start at logon**, and quits. One process per home: the tray
 `synth-sync daemon` refuse to run for a home the other already runs.
 
 ```bash
-synth-sync --home <home> autostart install --start   # per-user logon task, no admin needed
+synth-sync --home <home> install --start     # copy to %LOCALAPPDATA%\Programs\synth-sync, start at logon
 synth-sync --home <home> autostart status
 synth-sync --home <home> autostart uninstall
 ```
+
+`install` copies both programs into the per-user Programs folder (a running tray is renamed
+aside, so upgrades work) and registers a per-user logon task for the installed tray; no admin
+rights are needed. Start at logon is only registered for an installed copy, never for a build or
+download folder (`autostart install --exe <path>` overrides this deliberately).
+
+Run `install` on each PC yourself. Do not register the task on another PC through remote
+PowerShell: Microsoft Defender's behaviour monitoring treats that as malware persistence. In
+testing, it quarantined an unsigned tray that was set up that way, while the same tray
+registered locally was left alone. If Defender flags a build you trust, report it at
+<https://aka.ms/wdsi> rather than adding exclusions.
 
 Windows 11 puts new tray icons in the overflow (^) at first; drag it onto the taskbar to keep it
 visible.

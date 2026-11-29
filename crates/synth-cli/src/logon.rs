@@ -13,6 +13,75 @@ pub fn task_name(home: &Path) -> String {
     format!(r"SynthSync\synth-sync-tray-{}", home_key(home))
 }
 
+/// The executables `synth-sync install` copies.
+pub const PROGRAMS: &[&str] = if cfg!(windows) {
+    &["synth-sync.exe", "synth-sync-tray.exe"]
+} else {
+    &["synth-sync", "synth-sync-tray"]
+};
+
+/// Per-user install folder: `%LOCALAPPDATA%\Programs\synth-sync`, the usual place for
+/// per-user apps (and where the owner's other tray tools live).
+pub fn install_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("synth-sync"))
+}
+
+/// Is `exe` inside `dir`? Start at logon only registers installed copies, never a build or
+/// download folder.
+pub fn is_inside(exe: &Path, dir: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/").to_lowercase();
+        s.trim_end_matches('/').to_string()
+    };
+    norm(exe).starts_with(&format!("{}/", norm(dir)))
+}
+
+/// Copy [`PROGRAMS`] from `src` into `dest`. A copy that is running (and so locked) is renamed
+/// aside first; leftovers from earlier installs are removed when no longer locked.
+pub fn install_files(src: &Path, dest: &Path) -> Result<Vec<PathBuf>> {
+    for p in PROGRAMS {
+        if !src.join(p).is_file() {
+            bail!(
+                "{} is missing; build both binaries first",
+                src.join(p).display()
+            );
+        }
+    }
+    std::fs::create_dir_all(dest)?;
+    // Copies renamed aside by an earlier install, now that they may no longer be running.
+    for ent in std::fs::read_dir(dest)?.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.contains(".old-") || name.contains(".new-") {
+            let _ = std::fs::remove_file(ent.path());
+        }
+    }
+    let tag = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let mut out = Vec::new();
+    for p in PROGRAMS {
+        let (from, to) = (src.join(p), dest.join(p));
+        if to.exists() && std::fs::canonicalize(&from)? == std::fs::canonicalize(&to)? {
+            out.push(to);
+            continue;
+        }
+        let new = dest.join(format!("{p}.new-{tag}"));
+        std::fs::copy(&from, &new)?;
+        if to.exists() && std::fs::remove_file(&to).is_err() {
+            // A running executable cannot be deleted on Windows, but it can be renamed.
+            std::fs::rename(&to, dest.join(format!("{p}.old-{tag}")))?;
+        }
+        std::fs::rename(&new, &to)?;
+        out.push(to);
+    }
+    Ok(out)
+}
+
 /// `synth-sync-tray` next to the running executable.
 pub fn default_tray_exe() -> Option<PathBuf> {
     let name = if cfg!(windows) {
@@ -96,7 +165,11 @@ fn schtasks(args: &[&str]) -> Result<String> {
     }
 }
 
+/// Register start at logon for `home`. Without an explicit `exe`, only an installed copy (in
+/// [`install_dir`]) is accepted. Always runs locally: registering tasks on another PC through
+/// remote PowerShell is exactly what security software treats as an attack.
 pub fn install(home: &Path, exe: Option<PathBuf>, start: bool) -> Result<String> {
+    let explicit_exe = exe.is_some();
     if !cfg!(windows) {
         bail!("autostart is Windows-only; use a systemd user unit or a launchd agent");
     }
@@ -108,11 +181,25 @@ pub fn install(home: &Path, exe: Option<PathBuf>, start: bool) -> Result<String>
         );
     }
     let exe = exe
+        .or_else(|| install_dir().map(|d| d.join(PROGRAMS[1])))
         .or_else(default_tray_exe)
         .ok_or_else(|| anyhow!("cannot find synth-sync-tray; pass --exe"))?;
     let exe = std::path::absolute(&exe)?;
     if !exe.exists() {
-        bail!("{} does not exist; build it or pass --exe", exe.display());
+        if explicit_exe {
+            bail!("{} does not exist", exe.display());
+        }
+        bail!(
+            "synth-sync is not installed ({} is missing); run `synth-sync install` first",
+            exe.display()
+        );
+    }
+    if !explicit_exe && !install_dir().is_some_and(|d| is_inside(&exe, &d)) {
+        bail!(
+            "{} is not an installed copy; run `synth-sync install` (it copies the app to the \
+             per-user Programs folder and registers start at logon from there)",
+            exe.display()
+        );
     }
     let name = task_name(&home);
     let xml = task_xml(
@@ -170,6 +257,59 @@ mod tests {
         assert!(x.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(x.contains("<Arguments>--home &quot;C:\\a&amp;b&quot;</Arguments>"));
         assert!(!x.contains("SYSTEM"));
+    }
+
+    #[test]
+    fn install_copies_and_replaces_a_running_copy() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let d = dest.path().join("Programs").join("synth-sync");
+        for p in PROGRAMS {
+            std::fs::write(src.path().join(p), b"v1").unwrap();
+        }
+        let out = install_files(src.path(), &d).unwrap();
+        assert_eq!(out.len(), PROGRAMS.len());
+        for p in PROGRAMS {
+            assert_eq!(std::fs::read(d.join(p)).unwrap(), b"v1");
+        }
+        // Hold one installed copy open, as a running tray would, then upgrade.
+        let held = std::fs::File::open(d.join(PROGRAMS[1])).unwrap();
+        for p in PROGRAMS {
+            std::fs::write(src.path().join(p), b"v2").unwrap();
+        }
+        install_files(src.path(), &d).unwrap();
+        for p in PROGRAMS {
+            assert_eq!(std::fs::read(d.join(p)).unwrap(), b"v2");
+        }
+        drop(held);
+        // The next install cleans up the renamed-aside copy.
+        install_files(src.path(), &d).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), PROGRAMS.len(), "{names:?}");
+        // Missing source binary is an error, not a partial install.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(install_files(empty.path(), &d).is_err());
+    }
+
+    #[test]
+    fn only_installed_copies_qualify_for_logon() {
+        let dir = Path::new(r"C:\Profiles\u\Programs\synth-sync");
+        assert!(is_inside(&dir.join("synth-sync-tray.exe"), dir));
+        assert!(is_inside(
+            Path::new(r"c:\profiles\U\programs\SYNTH-SYNC\synth-sync-tray.exe"),
+            dir
+        ));
+        assert!(!is_inside(
+            Path::new(r"D:\src\target\release\synth-sync-tray.exe"),
+            dir
+        ));
+        assert!(!is_inside(
+            Path::new(r"C:\Profiles\u\Programs\synth-sync-old\x.exe"),
+            dir
+        ));
     }
 
     #[test]

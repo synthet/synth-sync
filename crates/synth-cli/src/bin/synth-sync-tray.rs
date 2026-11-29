@@ -272,7 +272,8 @@ mod win {
                     let res = if logon::is_installed(home) {
                         logon::uninstall(home).map(|_| ())
                     } else {
-                        logon::install(home, std::env::current_exe().ok(), false).map(|_| ())
+                        // Only an installed copy is registered (see `synth-sync install`).
+                        logon::install(home, None, false).map(|_| ())
                     };
                     if let Err(e) = res {
                         message_box(&format!("Start at logon: {e:#}"), true);

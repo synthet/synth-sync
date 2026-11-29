@@ -49,6 +49,13 @@ enum Cmd {
     Peer(PeerCmd),
     #[command(subcommand)]
     Key(KeyCmd),
+    /// Copy synth-sync and synth-sync-tray into the per-user Programs folder and register the
+    /// tray to start at logon from there (Windows). Run it on each PC itself, never remotely.
+    Install {
+        /// Also start the tray now.
+        #[arg(long)]
+        start: bool,
+    },
     /// Start the tray app (which runs the sync node) at logon (Windows).
     #[command(subcommand)]
     Autostart(AutostartCmd),
@@ -183,6 +190,22 @@ async fn main() -> Result<()> {
             println!("{id}");
         }
         Cmd::Id => println!("{}", load(&home)?.device_id),
+        Cmd::Install { start } => {
+            let dir = synth_cli::logon::install_dir()
+                .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set"))?;
+            let src = std::env::current_exe()?
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| anyhow::anyhow!("cannot locate this executable's folder"))?;
+            for f in synth_cli::logon::install_files(&src, &dir)? {
+                println!("installed {}", f.display());
+            }
+            let tray = dir.join(synth_cli::logon::PROGRAMS[1]);
+            println!(
+                "start at logon: {}",
+                synth_cli::logon::install(&home, Some(tray), start)?
+            );
+        }
         Cmd::Autostart(AutostartCmd::Install { exe, start }) => {
             println!(
                 "installed {}",

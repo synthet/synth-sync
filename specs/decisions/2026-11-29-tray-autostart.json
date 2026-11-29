@@ -1,0 +1,44 @@
+{
+  "date": "2026-11-29",
+  "question": "How should the Windows tray app be installed and registered to start at logon?",
+  "options": {
+    "A": "Per-user logon scheduled task; local installer into %LOCALAPPDATA%\\Programs\\synth-sync; never register tasks through remote encoded PowerShell",
+    "B": "Same installer, autostart via HKCU Run value",
+    "C": "No autostart until binaries are code-signed",
+    "defer": "Defer to the owner"
+  },
+  "research": {
+    "model": "claude-fable-5-2 (independent researcher, read-only)",
+    "recommendation": "A",
+    "evidence": [
+      "Another tray tool by the same owner uses an unsigned exe in %LOCALAPPDATA%\\Programs and a locally registered per-user logon task; never flagged on two PCs",
+      "Defender Behavior:Win32/Persistence.A!ml quarantined the unsigned tray on one PC after a task was registered through powershell -EncodedCommand over SSH from an ad-hoc folder; the same exe registering its task locally on another PC was not flagged",
+      "Microsoft: false positives go to https://aka.ms/wdsi; no developer allow-list; signing aids identification but is not a documented fix for behaviour detections (learn.microsoft.com/defender-xdr/developer-faq)",
+      "Logon task gives restart-on-failure and single-instance policy (crates/synth-cli/src/logon.rs task XML); HKCU Run has neither"
+    ],
+    "spot_checked": [
+      "logon.rs RestartOnFailure and IgnoreNew in task XML",
+      "tray registered current_exe() (bin/synth-sync-tray.rs)",
+      "autostart install --exe wiring (main.rs)"
+    ]
+  },
+  "jev": {
+    "model": "jev-1.14.0",
+    "choice": "A",
+    "probabilities": {
+      "A": 1,
+      "B": 0,
+      "C": 0,
+      "defer": 0
+    },
+    "soundness_noul": 0.89
+  },
+  "approved_by": "owner, delegated to Jev (jev-1.14.0 A p=1.00) via /decide-with-agents",
+  "owner_only_not_done": [
+    "submitting the exe to Microsoft",
+    "restoring or changing quarantine",
+    "buying a code-signing certificate",
+    "running synth-sync install on each PC"
+  ],
+  "implemented": "synth-sync install; start at logon refuses non-installed copies unless --exe is explicit; README guidance"
+}
