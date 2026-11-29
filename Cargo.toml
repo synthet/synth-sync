@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.91"
+repository = "https://example.invalid/synth-sync"
+
+[workspace.dependencies]
+synth-core = { path = "crates/synth-core" }
+synth-fs = { path = "crates/synth-fs" }
+synth-store = { path = "crates/synth-store" }
+synth-transport = { path = "crates/synth-transport" }
+synth-engine = { path = "crates/synth-engine" }
+synth-transport-iroh = { path = "crates/synth-transport-iroh" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+blake3 = "1"
+hex = "0.4"
+rusqlite = { version = "0.43", features = ["bundled"] }
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+walkdir = "2"
+filetime = "0.2"
+tempfile = "3"
+proptest = "1"
+rand = "0.9"
+clap = { version = "4", features = ["derive"] }
+iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
