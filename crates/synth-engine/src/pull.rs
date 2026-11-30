@@ -295,34 +295,74 @@ fn hold_mass_deletion(
         deletes.push(would_delete(inner, &store, share, peer, remote)?);
     }
     let n = deletes.iter().filter(|d| **d).count();
+    let without_deletes = |rows: Vec<(DeviceId, FileEntry)>, deletes: Vec<bool>| {
+        rows.into_iter()
+            .zip(deletes)
+            .filter(|(_, d)| !d)
+            .map(|(r, _)| r)
+            .collect::<Vec<_>>()
+    };
+    if n == 0 {
+        return Ok(rows);
+    }
+    // A wipe reaches us as a burst of index batches. Apply deletions only once the burst is
+    // over, so it is judged as a whole and cannot slip under the threshold in pieces.
+    let quiet = inner
+        .last_index
+        .lock()
+        .unwrap()
+        .get(share)
+        .is_none_or(|t| t.elapsed() >= DELETE_SETTLE);
+    if !quiet {
+        inner.pull_notify.notify_one();
+        return Ok(without_deletes(rows, deletes));
+    }
+    // Deletions applied shortly before count too, so a slow trickle is caught as well.
+    let recent = {
+        let mut map = inner.recent_deletes.lock().unwrap();
+        let q = map.entry(*share).or_default();
+        while q.front().is_some_and(|t| t.elapsed() > DELETE_WINDOW) {
+            q.pop_front();
+        }
+        q.len()
+    };
     let live = store.list(share)?.iter().filter(|e| !e.deleted).count();
+    let (total, base) = (n + recent, live + recent);
     let (held, accepted) = (crate::held_key(share), crate::accept_key(share));
-    if pct >= 100 || n < crate::MASS_DELETE_MIN || n * 100 <= live * pct {
+    let record = |count: usize| {
+        let mut map = inner.recent_deletes.lock().unwrap();
+        let q = map.entry(*share).or_default();
+        let now = std::time::Instant::now();
+        q.extend(std::iter::repeat_n(now, count));
+    };
+    if pct >= 100 || total < crate::MASS_DELETE_MIN || total * 100 <= base * pct {
         store.meta_delete(&held)?;
         store.meta_delete(&accepted)?;
+        record(n);
         return Ok(rows);
     }
     if store.meta_get(&accepted)?.is_some() {
         tracing::warn!(share = %share, deletions = n, live, "applying accepted mass deletion");
         store.meta_delete(&held)?;
         store.meta_delete(&accepted)?;
+        inner.recent_deletes.lock().unwrap().remove(share);
         return Ok(rows);
     }
     let why = format!(
-        "peers would delete {n} of {live} live entries (over {pct}%); deletions are held. \
+        "peers would delete {total} of {base} live entries (over {pct}%); deletions are held. \
          Check the other devices, then run `synth-sync share accept-deletes {share}`"
     );
     if crate::held_reason(&store, share)?.as_deref() != Some(why.as_str()) {
         tracing::error!(share = %share, "{why}");
         store.meta_set(&held, why.as_bytes())?;
     }
-    Ok(rows
-        .into_iter()
-        .zip(deletes)
-        .filter(|(_, d)| !d)
-        .map(|(r, _)| r)
-        .collect())
+    Ok(without_deletes(rows, deletes))
 }
+
+/// Deletions wait until a share's incoming index has been quiet this long ([S-TB-6]).
+const DELETE_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+/// Deletions applied within this window count towards the mass-deletion threshold.
+const DELETE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Would processing this row delete a live local entry?
 fn would_delete(

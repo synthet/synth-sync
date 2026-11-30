@@ -58,6 +58,9 @@ enum Cmd {
         /// Do not create the "Synth Sync" desktop shortcut.
         #[arg(long)]
         no_shortcut: bool,
+        /// Only update the programs, icon and shortcut; leave start at logon as it is.
+        #[arg(long)]
+        no_autostart: bool,
     },
     /// Start the tray app (which runs the sync node) at logon (Windows).
     #[command(subcommand)]
@@ -194,7 +197,11 @@ async fn main() -> Result<()> {
             println!("{id}");
         }
         Cmd::Id => println!("{}", load(&home)?.device_id),
-        Cmd::Install { start, no_shortcut } => {
+        Cmd::Install {
+            start,
+            no_shortcut,
+            no_autostart,
+        } => {
             let dir = synth_cli::logon::install_dir()
                 .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set"))?;
             let src = std::env::current_exe()?
@@ -220,10 +227,14 @@ async fn main() -> Result<()> {
                 )?;
                 println!("desktop shortcut {}", lnk.display());
             }
-            println!(
-                "start at logon: {}",
-                synth_cli::logon::install(&home, Some(tray), start)?
-            );
+            if no_autostart {
+                println!("start at logon: left unchanged");
+            } else {
+                println!(
+                    "start at logon: {}",
+                    synth_cli::logon::install(&home, Some(tray), start)?
+                );
+            }
         }
         Cmd::Autostart(AutostartCmd::Install { exe, start }) => {
             println!(

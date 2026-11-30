@@ -47,6 +47,7 @@ pub async fn start(home: &Path) -> Result<Running> {
         scan_interval: Duration::from_secs_f64(c.scan_interval_secs),
         dial_interval: Duration::from_secs(2),
         pull_interval: Duration::from_secs(2),
+        watch: true,
     };
     let node = Node::start(cfg, transport).await?;
     Ok(Running { node, config: c })

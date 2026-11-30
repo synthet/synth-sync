@@ -30,6 +30,7 @@ fn cfg(dir: &Path, name: &str, peer: PeerAddr) -> NodeConfig {
         scan_interval: Duration::from_millis(300),
         dial_interval: Duration::from_millis(200),
         pull_interval: Duration::from_millis(200),
+        watch: false,
     }
 }
 

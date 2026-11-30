@@ -10,7 +10,11 @@ pub(crate) async fn scan_loop(inner: Arc<Inner>) {
     loop {
         tokio::select! {
             _ = tokio::time::sleep(inner.cfg.scan_interval) => {}
-            _ = inner.scan_notify.notified() => {}
+            _ = inner.scan_notify.notified() => {
+                // Coalesce a burst of change notifications (an editor's save, a copied folder)
+                // into one scan.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
         }
         for id in inner.shares.keys().copied().collect::<Vec<_>>() {
             if let Err(e) = scan_share(&inner, &id).await {

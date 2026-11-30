@@ -93,6 +93,7 @@ impl Harness {
             scan_interval: Duration::from_secs(3600),
             dial_interval: Duration::from_millis(50),
             pull_interval: Duration::from_millis(100),
+            watch: false,
         }
     }
 
@@ -124,7 +125,13 @@ fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
         let v = if e.is_dir() {
             None
         } else {
-            Some(std::fs::read(&e).unwrap())
+            // The engine may be renaming this file into place on Windows right now (briefly
+            // missing or locked). Leave it out of this snapshot; callers poll until the trees
+            // match, so the comparison itself is unchanged.
+            match std::fs::read(&e) {
+                Ok(b) => Some(b),
+                Err(_) => continue,
+            }
         };
         out.insert(rel, v);
     }
@@ -1261,4 +1268,26 @@ async fn small_delete_is_not_held() {
     scan_all(&[&a]).await;
     wait_until("deleted", 10, || tree(&h.root(2)).len() == 11).await;
     assert_eq!(b.held(&SHARE).unwrap(), None);
+}
+
+// [S-SM-2] a filesystem change is picked up promptly by the watcher, without waiting for the
+// periodic scan (here one hour) and without an explicit scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watcher_triggers_scan_without_waiting_for_interval() {
+    let h = Harness::new();
+    let mut ca = h.config(&Spec::rw(1, &[2]));
+    ca.watch = true;
+    let _a = Node::start(ca, Arc::new(h.net.endpoint(dev(1))))
+        .await
+        .unwrap();
+    let _b = h.start(Spec::rw(2, &[1])).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write(&h.root(1), "watched/new.txt", b"noticed");
+    wait_until("B receives a change nobody scanned for", 10, || {
+        std::fs::read(h.root(2).join("watched/new.txt"))
+            .ok()
+            .as_deref()
+            == Some(b"noticed")
+    })
+    .await;
 }

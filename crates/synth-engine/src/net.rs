@@ -196,6 +196,11 @@ async fn control(
                 if let Err(e) = inner.store().put_remote(&share, &peer, &entries) {
                     break Err(e);
                 }
+                inner
+                    .last_index
+                    .lock()
+                    .unwrap()
+                    .insert(share, std::time::Instant::now());
                 inner.pull_notify.notify_one();
             }
             Ok(Some(_)) => {}

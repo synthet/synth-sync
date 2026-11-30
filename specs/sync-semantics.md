@@ -156,6 +156,10 @@ authorized `ReadWrite` member.
   reports why. An operator releases the current hold with `share accept-deletes`; an accept
   given while nothing is held is refused, so it cannot pre-authorise a later wipe. This is the
   network-side twin of [S-SM-4]: it covers a peer whose folder was wiped or replaced.
+  A wipe arrives as a burst of index batches, so deletions are applied only after a share's
+  incoming index has been quiet for 1 s (other changes apply at once), and deletions applied in
+  the previous 2 minutes count towards the threshold. Without this, a burst split across pull
+  passes could slip under the threshold in pieces (found as a 1-in-5 test flake).
 
 ## 6. Content, blocks and installation
 

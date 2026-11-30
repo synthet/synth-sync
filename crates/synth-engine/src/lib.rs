@@ -15,6 +15,7 @@ use synth_transport::{Connection, PeerAddr, Transport};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
+mod fswatch;
 mod net;
 mod pull;
 mod scan;
@@ -77,6 +78,10 @@ pub struct NodeConfig {
     pub dial_interval: Duration,
     #[serde(with = "secs")]
     pub pull_interval: Duration,
+    /// Watch share folders for changes and scan soon after one, instead of waiting for
+    /// `scan_interval` ([S-SM-2]: hints only; the periodic scan stays the safety net).
+    #[serde(default)]
+    pub watch: bool,
 }
 
 mod secs {
@@ -135,6 +140,11 @@ pub(crate) struct Inner {
     pull_notify: Notify,
     scan_notify: Notify,
     tasks: Mutex<JoinSet<()>>,
+    watchers: Mutex<Vec<notify::RecommendedWatcher>>,
+    /// When each share last received index entries ([S-TB-6] settle time).
+    last_index: Mutex<HashMap<ShareId, std::time::Instant>>,
+    /// When recent deletions were applied per share ([S-TB-6] window).
+    recent_deletes: Mutex<HashMap<ShareId, std::collections::VecDeque<std::time::Instant>>>,
     pub stats: Stats,
 }
 
@@ -272,6 +282,9 @@ impl Node {
             pull_notify: Notify::new(),
             scan_notify: Notify::new(),
             tasks: Mutex::new(JoinSet::new()),
+            watchers: Mutex::new(Vec::new()),
+            last_index: Mutex::new(HashMap::new()),
+            recent_deletes: Mutex::new(HashMap::new()),
             stats: Stats::default(),
         });
         let node = Node(inner.clone());
@@ -284,6 +297,9 @@ impl Node {
         }
         inner.spawn(net::accept_loop(inner.clone()));
         inner.spawn(net::dial_loop(inner.clone()));
+        if inner.cfg.watch {
+            *inner.watchers.lock().unwrap() = fswatch::start(&inner);
+        }
         inner.spawn(scan::scan_loop(inner.clone()));
         inner.spawn(pull::pull_loop(inner.clone()));
         inner.spawn(pull::versions_loop(inner.clone()));
@@ -368,6 +384,7 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        self.0.watchers.lock().unwrap().clear();
         let conns: Vec<_> = self
             .0
             .conns
