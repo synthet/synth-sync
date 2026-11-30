@@ -101,7 +101,7 @@ file with matching hash, edits in about 10 s (the scan interval).*
   `--log-file` with size-based rotation.
 - **P2.2 Firewall.** Document one inbound UDP rule for the listen port, Private profile only.
   Adding it needs administrator rights and stays a manual step.
-- **P2.3 Watcher.** `ReadDirectoryChangesW` via `notify`, debounced (500 ms) into
+- **P2.3 Watcher.** *(Done 2026-11-29: a change on one PC reached another in 1.7 s.)* `ReadDirectoryChangesW` via `notify`, debounced (500 ms) into
   `request_scan`; the periodic full scan stays as the safety net ([S-SM-2]). Later, rescan
   only the touched paths.
 - **P2.4 Reachability (decision needed, §9 Q1).** The options, in order of preference:
@@ -109,7 +109,8 @@ file with matching hash, edits in about 10 s (the scan interval).*
   address as a second `--addr`; no code change, still private mode. (b) Otherwise run one
   self-hosted `iroh-relay` on a machine the owner controls and add it with `relay-add`.
   (c) LAN discovery via mDNS only reduces manual address upkeep; it does not help off-LAN.
-- **P2.5 Reconnect behaviour.** Exponential backoff per peer address, and a fast re-dial on
+- **P2.5 Reconnect behaviour.** *(Done 2026-11-29 as QUIC keep-alive 2 s / idle timeout 6 s:
+  a restarted peer is connected again in about 7 s, previously about 15 s of rejected dials.)* Exponential backoff per peer address, and a fast re-dial on
   network-change events, so the laptop resumes quickly after sleep or a Wi-Fi change.
 
 ### Phase 3: trial (≥ 7 days, Resilio still authoritative)

@@ -4,7 +4,7 @@
 //! user-supplied URLs (self-hosted `iroh-relay`).
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use iroh::endpoint::{Connection as IrohConnection, presets};
+use iroh::endpoint::{Connection as IrohConnection, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,6 +20,11 @@ pub struct IrohOptions {
     /// User-operated relay servers. Empty = relays disabled.
     pub relays: Vec<String>,
 }
+
+/// QUIC keep-alive: must stay well below [`IDLE_TIMEOUT`] on both peers.
+pub const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
+/// A connection silent this long is considered dead.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 pub fn generate_secret() -> [u8; 32] {
     rand::random()
@@ -38,9 +43,17 @@ pub struct IrohTransport {
 impl IrohTransport {
     pub async fn bind(secret: [u8; 32], opts: IrohOptions) -> Result<Self> {
         // `Minimal` = crypto provider only: no address lookup, relays disabled.
+        // Notice a dead connection (peer asleep, restarted or off the network) within seconds.
+        // Until it is noticed, the duplicate-connection rule ([S-IX-4]) can keep rejecting the
+        // peer's fresh connections, so this bounds how long a reconnect can take.
+        let quic = QuicTransportConfig::builder()
+            .keep_alive_interval(KEEP_ALIVE)
+            .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("idle timeout fits")))
+            .build();
         let mut b = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&secret))
-            .alpns(vec![ALPN.to_vec()]);
+            .alpns(vec![ALPN.to_vec()])
+            .transport_config(quic);
         if !opts.bind.is_empty() {
             b = b.clear_ip_transports();
             for a in &opts.bind {
