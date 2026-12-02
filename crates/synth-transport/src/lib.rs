@@ -19,6 +19,30 @@ pub type RecvHalf = Box<dyn AsyncRead + Send + Unpin>;
 pub struct PeerAddr {
     pub id: DeviceId,
     pub addrs: Vec<SocketAddr>,
+    /// `host:port` names (e.g. `nas.lan:47910`), resolved at every dial so a peer whose
+    /// DHCP address changed is still found.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
+impl PeerAddr {
+    /// Socket addresses to try now: the fixed ones plus whatever `hosts` resolve to.
+    pub async fn resolve(&self) -> Vec<SocketAddr> {
+        let mut out = self.addrs.clone();
+        for h in &self.hosts {
+            match tokio::net::lookup_host(h.as_str()).await {
+                Ok(found) => {
+                    for a in found {
+                        if !out.contains(&a) {
+                            out.push(a);
+                        }
+                    }
+                }
+                Err(e) => tracing::debug!(host = %h, "cannot resolve: {e}"),
+            }
+        }
+        out
+    }
 }
 
 #[async_trait]
@@ -79,4 +103,29 @@ pub async fn write_raw_frame(w: &mut SendHalf, b: &[u8]) -> Result<()> {
     w.write_all(b).await?;
     w.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hosts_are_resolved_and_bad_ones_skipped() {
+        let p = PeerAddr {
+            id: DeviceId([1; 32]),
+            addrs: vec!["192.0.2.1:9".parse().unwrap()],
+            hosts: vec![
+                "localhost:4".into(),
+                "no-such-host.invalid:5".into(),
+                "bad".into(),
+            ],
+        };
+        let got = p.resolve().await;
+        assert!(got.contains(&"192.0.2.1:9".parse().unwrap()));
+        assert!(
+            got.iter().any(|a| a.port() == 4 && a.ip().is_loopback()),
+            "{got:?}"
+        );
+        assert!(got.iter().all(|a| a.port() != 5));
+    }
 }

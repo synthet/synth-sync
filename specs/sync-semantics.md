@@ -55,6 +55,18 @@ Each path on each device is in exactly one state:
   periodically; correctness MUST NOT depend on watcher delivery.
 - **[S-SM-3]** `Blocked` paths are reported via status/API and retried on the next pull pass;
   they are never silently dropped.
+- **[S-SM-4]** A share is **attached** only while its root is a directory holding the `.synth`
+  marker directory. A device MUST NOT scan or pull a detached share, and MUST NOT re-create
+  the root of a share that already has index entries. Otherwise an unplugged drive, an
+  unmounted volume, a moved folder or an empty folder in its place would look like "every file
+  was deleted" and the deletion would reach every peer. The root and marker are created only for
+  a share with no index yet.
+- **[S-SM-5]** A scan records only what it observed. A path the walk could not observe (a
+  directory it cannot list, an entry whose metadata it cannot read) is **uncertain**: index
+  entries at or below it MUST NOT be tombstoned. A file it sees but cannot read (locked by
+  another program, no permission) is skipped for that pass and keeps its entry. One unreadable
+  path MUST NOT abort the scan of the rest of the share. A root that cannot be read at all
+  fails the whole scan.
 
 ## 3. Version vectors
 
@@ -131,8 +143,23 @@ authorized `ReadWrite` member.
   sequence **and** an administrator retention window (default 30 days) has elapsed. A
   "forget device" action removes a member from the acknowledgement set. *(spike: tombstones
   are kept forever.)*
-- **[S-TB-5]** *(P1)* Files deleted or replaced by sync SHOULD be moved to a per-share
-  versions area (`.synth/versions/`) with a retention policy, since sync is not backup.
+- **[S-TB-5]** Files deleted or replaced by sync are kept in the per-share versions area
+  `.synth/versions/<dirs>/<stem>~<YYYYMMDD-HHMMSS>[-n]<.ext>` (UTC time of the change), since
+  sync is not backup. A deleted file is moved there. A replaced file is hard-linked (copied
+  where links are unsupported) *before* the atomic rename installs the new content, so an
+  interrupted install never loses the old file. Versions older than `keep_versions_days`
+  (default 30; 0 disables the area) are swept hourly. The area lives in `.synth`, so each
+  device keeps its own ([S-CT-6]).
+- **[S-TB-6]** Mass-deletion guard. If one pull pass would delete at least 10 live entries
+  **and** more than `max_delete_percent` (default 50; 100 disables) of the live entries, the
+  device applies everything else but holds those deletions (their rows stay pending) and
+  reports why. An operator releases the current hold with `share accept-deletes`; an accept
+  given while nothing is held is refused, so it cannot pre-authorise a later wipe. This is the
+  network-side twin of [S-SM-4]: it covers a peer whose folder was wiped or replaced.
+  A wipe arrives as a burst of index batches, so deletions are applied only after a share's
+  incoming index has been quiet for 1 s (other changes apply at once), and deletions applied in
+  the previous 2 minutes count towards the threshold. Without this, a burst split across pull
+  passes could slip under the threshold in pieces (found as a 1-in-5 test flake).
 
 ## 6. Content, blocks and installation
 
@@ -198,8 +225,13 @@ authorized `ReadWrite` member.
 - **[S-PA-3]** Each path has a **collision key**: NFC → Unicode lowercase. When the share's
   filesystem is case-insensitive (detected at startup by a probe file in `.synth/`, or forced
   by configuration), before creating a path a device MUST check for a live entry or on-disk
-  name with the same collision key but a different spelling. If one exists, the new path is
-  `Blocked` (not overwritten, not mangled). Case-sensitive filesystems store both names.
+  name with the same collision key but a different spelling, **for the path and for each of its
+  ancestors**. If one exists, the new path is `Blocked` (not overwritten, not mangled).
+  Case-sensitive filesystems store both names.
+  The check MUST run before the device compares the disk with its index ([S-SM-1]): on a
+  case-insensitive filesystem a lookup of `photo.nef` finds `Photo.NEF`, and treating that as
+  a local change would record a phantom entry under the second spelling. (Found when the test
+  suite first ran on Windows.)
   Policy choice: *skip object and report*. Rejecting the whole share or mangling names were
   considered and rejected as more surprising.
 - **[S-PA-4]** Names unrepresentable on the local platform (on Windows: reserved device names
@@ -222,7 +254,22 @@ authorized `ReadWrite` member.
 - **[S-IX-4]** When two connections exist between the same pair of devices, both keep the one
   dialed by the device with the smaller DeviceId and close the other.
 
-## 10. Open decisions
+## 10. Ignore patterns
+
+- **[S-IG-1]** Each share has an ignore set: per-share patterns from the device's configuration
+  plus built-in defaults (`/.sync` and `*.!sync` left by Resilio Sync, `desktop.ini`,
+  `Thumbs.db`, `ehthumbs.db`, `.DS_Store`, Office `~$*` owner files). *(spike)* Patterns
+  are local configuration and are not synchronized; devices of one share SHOULD use the same
+  list.
+- **[S-IG-2]** Syntax: one pattern per line, blank lines and `#` comments allowed. A bare
+  `name` matches that component at any depth, a leading `/` anchors at the share root, `a/b`
+  matches consecutive components, `*` and `?` never cross `/`, and a matched directory
+  ignores everything below it. Matching is case-insensitive.
+- **[S-IG-3]** An ignored path is not scanned, not advertised, not installed or deleted on
+  behalf of a peer, and not tombstoned. An entry recorded before its path became ignored is
+  kept unchanged.
+
+## 11. Open decisions
 
 | # | Question | Current position |
 |---|---|---|

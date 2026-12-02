@@ -10,7 +10,11 @@ pub(crate) async fn scan_loop(inner: Arc<Inner>) {
     loop {
         tokio::select! {
             _ = tokio::time::sleep(inner.cfg.scan_interval) => {}
-            _ = inner.scan_notify.notified() => {}
+            _ = inner.scan_notify.notified() => {
+                // Coalesce a burst of change notifications (an editor's save, a copied folder)
+                // into one scan.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
         }
         for id in inner.shares.keys().copied().collect::<Vec<_>>() {
             if let Err(e) = scan_share(&inner, &id).await {
@@ -70,24 +74,60 @@ pub(crate) async fn scan_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()
     let share = *share;
     // Hashing is blocking work.
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let (items, skipped) = synth_fs::walk(&root)?;
+        synth_fs::check_share_root(&root)?;
+        let ignore = inner2.shares[&share].ignore.clone();
+        let (items, skipped) = synth_fs::walk(&root, &ignore)?;
+        let mut uncertain: Vec<RelPath> = Vec::new();
+        let mut problems: Vec<(String, String)> = Vec::new();
         for s in skipped {
-            tracing::debug!("skipped {}: {}", s.path.display(), s.reason);
+            match s.uncertain {
+                Some(p) => {
+                    problems.push((p.to_string(), s.reason.clone()));
+                    tracing::warn!(
+                        "cannot read {}, keeping its index entries: {}",
+                        s.path.display(),
+                        s.reason
+                    );
+                    uncertain.push(p);
+                }
+                None => tracing::debug!("skipped {}: {}", s.path.display(), s.reason),
+            }
         }
         let mut seen: HashSet<RelPath> = HashSet::new();
         for item in &items {
             seen.insert(item.path.clone());
             let local = inner2.store().get(&share, &item.path)?;
-            if let Some(e) = observe(&inner2, &root, item, local.as_ref())? {
-                inner2.put_local(&share, &e)?;
+            match observe(&inner2, &root, item, local.as_ref()) {
+                Ok(Some(e)) => inner2.put_local(&share, &e)?,
+                Ok(None) => {}
+                // Locked by another program, no permission, changing under us: skip it this
+                // pass. It is in `seen`, so its existing entry is kept, not tombstoned.
+                Err(e) => {
+                    tracing::warn!(path = %item.path, "cannot read, will retry: {e:#}");
+                    problems.push((item.path.to_string(), format!("{e:#}")));
+                }
             }
         }
         let all = inner2.store().list(&share)?;
+        let under_uncertain = |p: &RelPath| {
+            uncertain.iter().any(|u| {
+                p == u
+                    || p.as_str()
+                        .strip_prefix(u.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
         for l in all {
-            if !l.deleted && !seen.contains(&l.path) {
+            // [S-IG-3] an entry recorded before its path became ignored is kept as it is.
+            if !l.deleted
+                && !seen.contains(&l.path)
+                && !under_uncertain(&l.path)
+                && !ignore.is_ignored(&l.path)
+            {
                 inner2.put_local(&share, &l.tombstone(inner2.me, synth_fs::now_secs()))?;
             }
         }
+        inner2.store().replace_local_problems(&share, &problems)?;
         Ok(())
     })
     .await??;
@@ -102,6 +142,9 @@ pub(crate) fn rescan_path(
 ) -> Result<Option<FileEntry>> {
     let root = &inner.shares[share].cfg.root;
     let local = inner.store().get(share, path)?;
+    if inner.shares[share].ignore.is_ignored(path) {
+        return Ok(local); // [S-IG-3]
+    }
     match synth_fs::stat(root, path)? {
         Some(item) => {
             if let Some(e) = observe(inner, root, &item, local.as_ref())? {

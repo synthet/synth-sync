@@ -15,6 +15,8 @@ tracing = { workspace = true }
 serde = { workspace = true }
 blake3 = { workspace = true }
 
+notify = "8"
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }

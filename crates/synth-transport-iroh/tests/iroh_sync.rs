@@ -22,11 +22,15 @@ fn cfg(dir: &Path, name: &str, peer: PeerAddr) -> NodeConfig {
             }],
             self_role: Role::ReadWrite,
             case_insensitive: None,
+            ignore: vec![],
+            keep_versions_days: 30,
+            max_delete_percent: 50,
         }],
         peers: vec![peer],
         scan_interval: Duration::from_millis(300),
         dial_interval: Duration::from_millis(200),
         pull_interval: Duration::from_millis(200),
+        watch: false,
     }
 }
 
@@ -54,10 +58,12 @@ async fn two_nodes_over_iroh_loopback() {
     let addr_a = PeerAddr {
         id: ta.local_id(),
         addrs: ta.local_addrs(),
+        hosts: vec![],
     };
     let addr_b = PeerAddr {
         id: tb.local_id(),
         addrs: tb.local_addrs(),
+        hosts: vec![],
     };
     assert!(
         addr_a.addrs.iter().all(|a| a.ip().is_loopback()),
@@ -94,6 +100,42 @@ async fn two_nodes_over_iroh_loopback() {
     b.shutdown().await;
 }
 
+/// A peer configured only by host name (no IP) is found by resolving it at dial time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dial_peer_by_host_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = IrohOptions {
+        bind: vec!["127.0.0.1:0".parse().unwrap()],
+        relays: vec![],
+    };
+    let ta = Arc::new(
+        IrohTransport::bind(generate_secret(), opts.clone())
+            .await
+            .unwrap(),
+    );
+    let tb = Arc::new(IrohTransport::bind(generate_secret(), opts).await.unwrap());
+    let port_b = tb.local_addrs()[0].port();
+    // A knows B only as localhost:<port>; B has no address for A (A must dial).
+    let addr_b = PeerAddr {
+        id: tb.local_id(),
+        addrs: vec![],
+        hosts: vec![format!("localhost:{port_b}")],
+    };
+    let addr_a = PeerAddr {
+        id: ta.local_id(),
+        addrs: vec![],
+        hosts: vec![],
+    };
+    let a = Node::start(cfg(dir.path(), "a", addr_b), ta).await.unwrap();
+    let b = Node::start(cfg(dir.path(), "b", addr_a), tb).await.unwrap();
+    std::fs::write(dir.path().join("a/share/hello.txt"), b"by name").unwrap();
+    a.scan_now().await.unwrap();
+    let rb = dir.path().join("b/share/hello.txt");
+    wait("B receives via host name", || rb.exists()).await;
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 /// Engine throughput over Iroh loopback (run: cargo test --release -p synth-transport-iroh
 /// --test iroh_sync -- --ignored --nocapture). Includes scan/hash on A, block fetch, per-block
 /// verification, final whole-file hash and atomic install on B.
@@ -118,10 +160,12 @@ async fn bench_engine_sync_throughput() {
     let addr_a = PeerAddr {
         id: ta.local_id(),
         addrs: ta.local_addrs(),
+        hosts: vec![],
     };
     let addr_b = PeerAddr {
         id: tb.local_id(),
         addrs: tb.local_addrs(),
+        hosts: vec![],
     };
     let mut ca = cfg(dir.path(), "a", addr_b);
     ca.scan_interval = Duration::from_secs(3600);

@@ -30,6 +30,8 @@ pub(crate) async fn pull_loop(inner: Arc<Inner>) {
 }
 
 pub(crate) async fn pull_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()> {
+    // Never install into, or delete from, a share whose folder is not attached.
+    synth_fs::check_share_root(&inner.shares[share].cfg.root)?;
     let mut rows = inner.store().dirty_remote(share)?;
     // [S-TB-2]: creations shallowest first, deletions deepest first.
     rows.sort_by_key(|(_, e)| {
@@ -39,6 +41,7 @@ pub(crate) async fn pull_share(inner: &Arc<Inner>, share: &ShareId) -> Result<()
             (0, e.path.depth())
         }
     });
+    let rows = hold_mass_deletion(inner, share, rows)?;
     let mut retry = false;
     for (peer, remote) in rows {
         match process(inner, share, &peer, &remote).await {
@@ -73,12 +76,29 @@ async fn process(
         }
         Some(Role::ReadWrite) => {}
     }
+    // [S-IG-3] whatever peers do with this path, this device does not install or delete it.
+    if inner.shares[share].ignore.is_ignored(&remote.path) {
+        return Ok(Outcome::Done);
+    }
     if let Some(p) = remote.path.local_platform_problem() {
         bail!("not representable on this platform: {p}"); // [S-PA-4]
     }
     let rt = &inner.shares[share];
     let guard = rt.lock.lock().await;
     let local = inner.store().get(share, &remote.path)?;
+    // [S-PA-3] before creating a path, and before anything compares the disk with the index:
+    // on a case-insensitive filesystem a lookup of `photo.nef` finds `Photo.NEF`, so a disk
+    // check (in any branch below) would rescan the other spelling and record a phantom entry
+    // under the new name.
+    if rt.case_insensitive && !remote.deleted && local.as_ref().is_none_or(|l| l.deleted) {
+        let root = &rt.cfg.root;
+        if let Some(other) = index_collision(inner, share, &remote.path)? {
+            bail!("case/normalization collision with {other}");
+        }
+        if let Some(other) = synth_fs::disk_collision(root, &remote.path)? {
+            bail!("case/normalization collision with on-disk {other}");
+        }
+    }
     match reconcile(local.as_ref(), remote) {
         Action::Nothing => Ok(Outcome::Done),
         Action::MergeVersion(e) => {
@@ -191,7 +211,7 @@ async fn apply(
     if e.deleted {
         match disk_kind {
             None => {}
-            Some(EntryKind::File) => synth_fs::remove_file(&root, &e.path)?,
+            Some(EntryKind::File) => remove_keeping_version(inner, share, &e.path)?,
             Some(EntryKind::Dir) => {
                 if !synth_fs::remove_dir_if_empty(&root, &e.path)? {
                     // [S-TB-3]: local content keeps the directory alive.
@@ -215,7 +235,7 @@ async fn apply(
     match e.kind {
         EntryKind::Dir => {
             if disk_kind == Some(EntryKind::File) {
-                synth_fs::remove_file(&root, &e.path)?;
+                remove_keeping_version(inner, share, &e.path)?;
             }
             synth_fs::create_dir(&root, &e.path)?;
             inner.put_local(share, e)?;
@@ -230,15 +250,6 @@ async fn apply(
                 inner.put_local(share, e)?;
                 return Ok(Outcome::Done);
             }
-            if rt.case_insensitive {
-                let c = inner.store().colliding(share, &e.path)?;
-                if let Some(other) = c.first() {
-                    bail!("case/normalization collision with {other}"); // [S-PA-3]
-                }
-                if let Some(other) = synth_fs::disk_collision(&root, &e.path)? {
-                    bail!("case/normalization collision with on-disk {other}");
-                }
-            }
             if disk_kind == Some(EntryKind::Dir) && !synth_fs::remove_dir_if_empty(&root, &e.path)?
             {
                 bail!("directory not empty, cannot replace with file");
@@ -252,11 +263,189 @@ async fn apply(
             {
                 return Ok(Outcome::Retry);
             }
+            // [S-TB-5] keep the content being replaced; a link, so the path keeps the old file
+            // until the atomic rename below.
+            if rt.cfg.keep_versions_days > 0 && disk_kind == Some(EntryKind::File) {
+                synth_fs::preserve_version(
+                    &root,
+                    &e.path,
+                    synth_fs::now_secs(),
+                    synth_fs::Preserve::Link,
+                )?;
+            }
             synth_fs::install_file(&root, &e.path, &staged, e.mtime_ns)?;
             inner.put_local(share, e)?;
             Ok(Outcome::Done)
         }
     }
+}
+
+/// [S-TB-6] Drop this pass's deletions from `rows` (they stay dirty) when they would remove
+/// too much of the share at once, unless an operator accepted the current hold.
+fn hold_mass_deletion(
+    inner: &Inner,
+    share: &ShareId,
+    rows: Vec<(DeviceId, FileEntry)>,
+) -> Result<Vec<(DeviceId, FileEntry)>> {
+    let rt = &inner.shares[share];
+    let pct = usize::from(rt.cfg.max_delete_percent);
+    let store = inner.store();
+    let mut deletes = Vec::with_capacity(rows.len());
+    for (peer, remote) in &rows {
+        deletes.push(would_delete(inner, &store, share, peer, remote)?);
+    }
+    let n = deletes.iter().filter(|d| **d).count();
+    let without_deletes = |rows: Vec<(DeviceId, FileEntry)>, deletes: Vec<bool>| {
+        rows.into_iter()
+            .zip(deletes)
+            .filter(|(_, d)| !d)
+            .map(|(r, _)| r)
+            .collect::<Vec<_>>()
+    };
+    if n == 0 {
+        return Ok(rows);
+    }
+    // A wipe reaches us as a burst of index batches. Apply deletions only once the burst is
+    // over, so it is judged as a whole and cannot slip under the threshold in pieces.
+    let quiet = inner
+        .last_index
+        .lock()
+        .unwrap()
+        .get(share)
+        .is_none_or(|t| t.elapsed() >= DELETE_SETTLE);
+    if !quiet {
+        inner.pull_notify.notify_one();
+        return Ok(without_deletes(rows, deletes));
+    }
+    // Deletions applied shortly before count too, so a slow trickle is caught as well.
+    let recent = {
+        let mut map = inner.recent_deletes.lock().unwrap();
+        let q = map.entry(*share).or_default();
+        while q.front().is_some_and(|t| t.elapsed() > DELETE_WINDOW) {
+            q.pop_front();
+        }
+        q.len()
+    };
+    let live = store.list(share)?.iter().filter(|e| !e.deleted).count();
+    let (total, base) = (n + recent, live + recent);
+    let (held, accepted) = (crate::held_key(share), crate::accept_key(share));
+    let record = |count: usize| {
+        let mut map = inner.recent_deletes.lock().unwrap();
+        let q = map.entry(*share).or_default();
+        let now = std::time::Instant::now();
+        q.extend(std::iter::repeat_n(now, count));
+    };
+    if pct >= 100 || total < crate::MASS_DELETE_MIN || total * 100 <= base * pct {
+        store.meta_delete(&held)?;
+        store.meta_delete(&accepted)?;
+        record(n);
+        return Ok(rows);
+    }
+    if store.meta_get(&accepted)?.is_some() {
+        tracing::warn!(share = %share, deletions = n, live, "applying accepted mass deletion");
+        store.meta_delete(&held)?;
+        store.meta_delete(&accepted)?;
+        inner.recent_deletes.lock().unwrap().remove(share);
+        return Ok(rows);
+    }
+    let why = format!(
+        "peers would delete {total} of {base} live entries (over {pct}%); deletions are held. \
+         Check the other devices, then run `synth-sync share accept-deletes {share}`"
+    );
+    if crate::held_reason(&store, share)?.as_deref() != Some(why.as_str()) {
+        tracing::error!(share = %share, "{why}");
+        store.meta_set(&held, why.as_bytes())?;
+    }
+    Ok(without_deletes(rows, deletes))
+}
+
+/// Deletions wait until a share's incoming index has been quiet this long ([S-TB-6]).
+const DELETE_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+/// Deletions applied within this window count towards the mass-deletion threshold.
+const DELETE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Would processing this row delete a live local entry?
+fn would_delete(
+    inner: &Inner,
+    store: &synth_store::Store,
+    share: &ShareId,
+    peer: &DeviceId,
+    remote: &FileEntry,
+) -> Result<bool> {
+    if !remote.deleted
+        || inner.role_of(share, peer) != Some(Role::ReadWrite)
+        || inner.shares[share].ignore.is_ignored(&remote.path)
+    {
+        return Ok(false);
+    }
+    let Some(local) = store.get(share, &remote.path)? else {
+        return Ok(false);
+    };
+    if local.deleted {
+        return Ok(false);
+    }
+    Ok(match reconcile(Some(&local), remote) {
+        Action::Adopt(e) => e.deleted,
+        Action::Conflict { resolved, .. } => resolved.deleted,
+        _ => false,
+    })
+}
+
+/// Delete a local file on behalf of sync, keeping it in the versions area ([S-TB-5]).
+fn remove_keeping_version(inner: &Inner, share: &ShareId, p: &synth_core::RelPath) -> Result<()> {
+    let rt = &inner.shares[share];
+    if rt.cfg.keep_versions_days > 0
+        && synth_fs::preserve_version(
+            &rt.cfg.root,
+            p,
+            synth_fs::now_secs(),
+            synth_fs::Preserve::Move,
+        )?
+        .is_some()
+    {
+        return Ok(());
+    }
+    synth_fs::remove_file(&rt.cfg.root, p)
+}
+
+/// Hourly retention sweep of every share's versions area ([S-TB-5]).
+pub(crate) async fn versions_loop(inner: Arc<Inner>) {
+    loop {
+        for rt in inner.shares.values() {
+            let days = rt.cfg.keep_versions_days;
+            if days == 0 || synth_fs::check_share_root(&rt.cfg.root).is_err() {
+                continue;
+            }
+            let root = rt.cfg.root.clone();
+            let cutoff = synth_fs::now_secs().saturating_sub(u64::from(days) * 86_400);
+            match tokio::task::spawn_blocking(move || synth_fs::sweep_versions(&root, cutoff)).await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    tracing::info!(share = %rt.cfg.id, removed = n, "expired versions")
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!(share = %rt.cfg.id, "version sweep failed: {e:#}"),
+                Err(e) => tracing::warn!("version sweep panicked: {e}"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    }
+}
+
+/// A live local entry spelled differently from `p` or from one of its ancestors ([S-PA-3]).
+fn index_collision(
+    inner: &Inner,
+    share: &ShareId,
+    p: &synth_core::RelPath,
+) -> Result<Option<synth_core::RelPath>> {
+    let mut cur = Some(p.clone());
+    while let Some(q) = cur {
+        if let Some(other) = inner.store().colliding(share, &q)?.into_iter().next() {
+            return Ok(Some(other));
+        }
+        cur = q.parent();
+    }
+    Ok(None)
 }
 
 /// Assemble `e` in the staging area, reusing verified local data ([S-CT-3], [S-CT-4]).

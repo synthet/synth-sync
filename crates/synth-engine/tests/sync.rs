@@ -77,6 +77,9 @@ impl Harness {
                     .collect(),
                 self_role: s.self_role,
                 case_insensitive: s.case_insensitive,
+                ignore: vec![],
+                keep_versions_days: 30,
+                max_delete_percent: 50,
             }],
             peers: s
                 .members
@@ -84,11 +87,13 @@ impl Harness {
                 .map(|(m, _)| PeerAddr {
                     id: dev(*m),
                     addrs: vec![],
+                    hosts: vec![],
                 })
                 .collect(),
             scan_interval: Duration::from_secs(3600),
             dial_interval: Duration::from_millis(50),
             pull_interval: Duration::from_millis(100),
+            watch: false,
         }
     }
 
@@ -120,7 +125,13 @@ fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
         let v = if e.is_dir() {
             None
         } else {
-            Some(std::fs::read(&e).unwrap())
+            // The engine may be renaming this file into place on Windows right now (briefly
+            // missing or locked). Leave it out of this snapshot; callers poll until the trees
+            // match, so the comparison itself is unchanged.
+            match std::fs::read(&e) {
+                Ok(b) => Some(b),
+                Err(_) => continue,
+            }
         };
         out.insert(rel, v);
     }
@@ -625,22 +636,90 @@ async fn malformed_paths_rejected() {
     wait_until("still syncs", 10, || h.root(2).join("ok.txt").exists()).await;
 }
 
+/// Accept a dial from node `b` as raw-protocol peer `n`, finish the handshake and send one
+/// full index for SHARE.
+async fn fake_peer_sends(
+    peer: &synth_transport::memory::MemoryTransport,
+    entries: Vec<FileEntry>,
+) -> impl Sized {
+    let conn = tokio::time::timeout(Duration::from_secs(5), peer.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut w, mut r) = conn.accept_bi().await.unwrap();
+    assert!(matches!(
+        read_msg(&mut r).await.unwrap(),
+        Some(Message::Hello { .. })
+    ));
+    write_msg(
+        &mut w,
+        &Message::Hello {
+            version: PROTOCOL_VERSION,
+            device_name: "peer".into(),
+            shares: vec![SHARE],
+        },
+    )
+    .await
+    .unwrap();
+    write_msg(
+        &mut w,
+        &Message::Index {
+            share: SHARE,
+            entries,
+            full: true,
+        },
+    )
+    .await
+    .unwrap();
+    // The caller holds the connection and both halves: dropping them ends the control stream.
+    (conn, w, r)
+}
+
+/// An entry authored by `by`. Empty files and directories need no block transfer, so a fake
+/// peer never has to serve data.
+fn empty_entry(by: DeviceId, p: &str, kind: EntryKind) -> FileEntry {
+    FileEntry {
+        path: RelPath::parse(p).unwrap(),
+        kind,
+        version: VersionVector::default().bumped(by.short(), 1),
+        deleted: false,
+        size: 0,
+        mtime_ns: 1_600_000_000_000_000_000,
+        hash: if kind == EntryKind::File {
+            *blake3::hash(b"").as_bytes()
+        } else {
+            [0; 32]
+        },
+        blocks: vec![],
+        modified_by: by,
+    }
+}
+
+fn case_insensitive_node(n: u8, peer: u8) -> Spec {
+    Spec {
+        n,
+        members: vec![(peer, Role::ReadWrite)],
+        self_role: Role::ReadWrite,
+        case_insensitive: Some(true),
+    }
+}
+
 // [S-PA-3] case-only collisions are blocked, not overwritten, on case-insensitive targets.
+// The two spellings come from a raw-protocol peer, so the test does not need a case-sensitive
+// filesystem on the sending side (Windows and macOS hosts have none by default).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn case_collision_blocked() {
     let h = Harness::new();
-    let a = h.start(Spec::rw(1, &[2])).await;
-    let b = h
-        .start(Spec {
-            n: 2,
-            members: vec![(1, Role::ReadWrite)],
-            self_role: Role::ReadWrite,
-            case_insensitive: Some(true),
-        })
-        .await;
-    write(&h.root(1), "Photo.NEF", b"upper");
-    write(&h.root(1), "photo.nef", b"lower");
-    scan_all(&[&a]).await;
+    let peer = h.net.endpoint(dev(5));
+    let b = h.start(case_insensitive_node(2, 5)).await;
+    let _conn = fake_peer_sends(
+        &peer,
+        vec![
+            empty_entry(dev(5), "Photo.NEF", EntryKind::File),
+            empty_entry(dev(5), "photo.nef", EntryKind::File),
+        ],
+    )
+    .await;
     wait_until("one installed, one blocked", 10, || {
         let t = tree(&h.root(2));
         t.len() == 1 && !b.blocked(&SHARE).unwrap().is_empty()
@@ -648,8 +727,48 @@ async fn case_collision_blocked() {
     .await;
     let blocked = b.blocked(&SHARE).unwrap();
     assert!(blocked[0].1.contains("collision"), "{blocked:?}");
-    // A, a case-sensitive filesystem, still has both.
-    assert_eq!(tree(&h.root(1)).len(), 2);
+    // No phantom entry for the blocked spelling: it would be advertised as this device's file.
+    let live: Vec<String> = b
+        .entries(&SHARE)
+        .unwrap()
+        .iter()
+        .filter(|e| !e.deleted)
+        .map(|e| e.path.to_string())
+        .collect();
+    assert_eq!(live.len(), 1, "{live:?}");
+}
+
+// [S-PA-3] a remote path whose *ancestor* differs only in case from a local directory is
+// blocked too; otherwise its children would land inside the local spelling and be recorded
+// under two names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn case_collision_in_ancestor_blocked() {
+    let h = Harness::new();
+    let peer = h.net.endpoint(dev(5));
+    write(&h.root(2), "Photos/keep.txt", b"local");
+    let b = h.start(case_insensitive_node(2, 5)).await;
+    let _conn = fake_peer_sends(
+        &peer,
+        vec![
+            empty_entry(dev(5), "photos", EntryKind::Dir),
+            empty_entry(dev(5), "photos/new.txt", EntryKind::File),
+        ],
+    )
+    .await;
+    wait_until("both remote paths blocked", 10, || {
+        b.blocked(&SHARE).unwrap().len() == 2
+    })
+    .await;
+    let mut live: Vec<String> = b
+        .entries(&SHARE)
+        .unwrap()
+        .iter()
+        .filter(|e| !e.deleted)
+        .map(|e| e.path.to_string())
+        .collect();
+    live.sort();
+    assert_eq!(live, vec!["Photos", "Photos/keep.txt"]);
+    assert!(!h.root(2).join("Photos").join("new.txt").exists());
 }
 
 // [S-TB-3] a peer deletes a directory while another adds a file inside it.
@@ -669,6 +788,506 @@ async fn directory_delete_keeps_new_local_files() {
     wait_until("converged", 15, || {
         let t = tree(&h.root(1));
         t == tree(&h.root(2)) && t.contains_key("d/new.txt") && !t.contains_key("d/x.txt")
+    })
+    .await;
+}
+
+/// Make a path unreadable to this process until the guard drops. Windows: deny the current
+/// user "list folder / read data" with an ACL (the case of a folder another account owns).
+/// Unix: `chmod 000`. Returns `None` if the platform still lets us read it (running as root).
+struct Unreadable(PathBuf);
+impl Unreadable {
+    fn make(p: &Path) -> Option<Unreadable> {
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").unwrap();
+            let st = std::process::Command::new("icacls")
+                .arg(p)
+                .arg("/deny")
+                .arg(format!("{user}:(RD)"))
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "icacls failed: {st:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let readable = if p.is_dir() {
+            std::fs::read_dir(p).is_ok()
+        } else {
+            std::fs::read(p).is_ok()
+        };
+        let g = Unreadable(p.to_path_buf());
+        if readable { None } else { Some(g) }
+    }
+}
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").unwrap();
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .arg("/remove:d")
+                .arg(user)
+                .output();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if self.0.is_dir() { 0o755 } else { 0o644 };
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
+fn live(n: &Node, p: &str) -> bool {
+    n.entry(&SHARE, p).unwrap().is_some_and(|e| !e.deleted)
+}
+
+// [S-SM-2] one file the scanner cannot read (locked by another program, no permission) is
+// skipped and reported; it does not abort the scan of everything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_file_does_not_stop_scan() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let _b = h.start(Spec::rw(2, &[1])).await;
+    write(&h.root(1), "locked.txt", b"secret");
+    write(&h.root(1), "ok.txt", b"fine");
+    let Some(guard) = Unreadable::make(&h.root(1).join("locked.txt")) else {
+        eprintln!("skipped: running with privileges that ignore permissions");
+        return;
+    };
+    a.scan_now()
+        .await
+        .expect("scan succeeds despite one unreadable file");
+    wait_until("readable file synced", 10, || {
+        h.root(2).join("ok.txt").exists()
+    })
+    .await;
+    assert!(!live(&a, "locked.txt"));
+    drop(guard);
+    a.scan_now().await.unwrap();
+    wait_until("file synced once readable", 10, || {
+        h.root(2).join("locked.txt").exists()
+    })
+    .await;
+}
+
+// [S-SM-2] [S-TB-1] a directory the scanner cannot list is not evidence that its contents
+// were deleted: nothing under it may be tombstoned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_directory_is_not_a_deletion() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let _b = h.start(Spec::rw(2, &[1])).await;
+    write(&h.root(1), "d/x.txt", b"x");
+    scan_all(&[&a]).await;
+    wait_until("initial", 10, || h.root(2).join("d/x.txt").exists()).await;
+    let Some(guard) = Unreadable::make(&h.root(1).join("d")) else {
+        eprintln!("skipped: running with privileges that ignore permissions");
+        return;
+    };
+    a.scan_now().await.unwrap();
+    assert!(live(&a, "d/x.txt"), "tombstoned a file it could not see");
+    assert!(live(&a, "d"));
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.root(2).join("d/x.txt").exists());
+}
+
+// [S-SM-2] a share root that vanished (unplugged drive, unmounted volume, moved folder) must
+// not be scanned as "everything deleted", and must not be silently re-created empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_share_root_is_not_a_mass_deletion() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let _b = h.start(Spec::rw(2, &[1])).await;
+    write(&h.root(1), "keep.txt", b"keep");
+    scan_all(&[&a]).await;
+    wait_until("initial", 10, || h.root(2).join("keep.txt").exists()).await;
+    let moved = h.root(1).with_file_name("moved-away");
+    std::fs::rename(h.root(1), &moved).unwrap();
+    assert!(
+        a.scan_now().await.is_err(),
+        "scan of a missing root must fail"
+    );
+    assert!(live(&a, "keep.txt"));
+    assert!(!h.root(1).exists(), "share root was re-created");
+    // An empty folder in its place (e.g. a mount point with nothing mounted) is no better.
+    std::fs::create_dir(h.root(1)).unwrap();
+    assert!(
+        a.scan_now().await.is_err(),
+        "scan of a root without its marker must fail"
+    );
+    assert!(live(&a, "keep.txt"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.root(2).join("keep.txt").exists());
+}
+
+// [S-IG-1] [S-IG-3] ignored paths are never recorded or sent, and never installed from a peer
+// that does not ignore them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ignored_paths_neither_sent_nor_installed() {
+    let h = Harness::new();
+    let mut cfg = h.config(&Spec::rw(1, &[2]));
+    cfg.shares[0].ignore = vec!["*.tmp".into(), "/cache".into()];
+    let a = Node::start(cfg, Arc::new(h.net.endpoint(dev(1))))
+        .await
+        .unwrap();
+    let b = h.start(Spec::rw(2, &[1])).await;
+    write(&h.root(1), "a.txt", b"a");
+    write(&h.root(1), "x.tmp", b"tmp");
+    write(&h.root(1), "cache/big.bin", b"big");
+    write(&h.root(1), ".sync/IgnoreList", b"resilio");
+    write(&h.root(1), "sub/desktop.ini", b"[.ShellClassInfo]");
+    scan_all(&[&a]).await;
+    wait_until("a.txt synced", 10, || h.root(2).join("a.txt").exists()).await;
+    let mut names: Vec<String> = a
+        .entries(&SHARE)
+        .unwrap()
+        .iter()
+        .map(|e| e.path.to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["a.txt", "sub"]);
+    // B does not ignore *.tmp; A must still not install what B sends.
+    write(&h.root(2), "y.tmp", b"from b");
+    write(&h.root(2), "cache/c.bin", b"c");
+    write(&h.root(2), "b.txt", b"b");
+    scan_all(&[&b]).await;
+    wait_until("b.txt synced", 10, || h.root(1).join("b.txt").exists()).await;
+    assert!(!h.root(1).join("y.tmp").exists());
+    assert!(!h.root(1).join("cache/c.bin").exists());
+    // Ignored local files are left alone, not deleted, by A's later scans.
+    a.scan_now().await.unwrap();
+    assert!(h.root(1).join("x.tmp").exists());
+    assert!(a.entry(&SHARE, "x.tmp").unwrap().is_none());
+}
+
+// Migration from another sync tool: every device already holds the same files when it first
+// starts. Independent first scans give concurrent vectors with identical content, which
+// [S-RC-1] merges: no conflict copies and no block transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_seed_converges_without_transfer_or_conflicts() {
+    let h = Harness::new();
+    let big: Vec<u8> = (0..(BLOCK_SIZE as usize * 2 + 7))
+        .map(|i| (i % 253) as u8)
+        .collect();
+    for n in [1u8, 2, 3] {
+        write(&h.root(n), "docs/readme.md", b"same everywhere");
+        write(&h.root(n), "big.bin", &big);
+        std::fs::create_dir_all(h.root(n).join("empty-dir")).unwrap();
+    }
+    let a = h.start(Spec::rw(1, &[2, 3])).await;
+    let b = h.start(Spec::rw(2, &[1, 3])).await;
+    let c = h.start(Spec::rw(3, &[1, 2])).await;
+    wait_until("all versions merged", 15, || {
+        let va: Vec<_> = a
+            .entries(&SHARE)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.version)
+            .collect();
+        let vb: Vec<_> = b
+            .entries(&SHARE)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.version)
+            .collect();
+        let vc: Vec<_> = c
+            .entries(&SHARE)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.version)
+            .collect();
+        va.len() == 4 && va == vb && vb == vc
+    })
+    .await;
+    for (n, node) in [(1u8, &a), (2, &b), (3, &c)] {
+        assert!(conflict_copies(&tree(&h.root(n))).is_empty(), "node {n}");
+        assert_eq!(
+            Stats::get(&node.stats().blocks_fetched),
+            0,
+            "node {n} fetched blocks"
+        );
+        assert_eq!(Stats::get(&node.stats().conflicts), 0, "node {n}");
+    }
+}
+
+// [S-SM-4] a node restarted while one share's folder is missing keeps that share detached
+// (not re-created, not scanned) and still starts and syncs its other work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_missing_share_root_stays_detached() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let _b = h.start(Spec::rw(2, &[1])).await;
+    write(&h.root(1), "keep.txt", b"keep");
+    scan_all(&[&a]).await;
+    wait_until("initial", 10, || h.root(2).join("keep.txt").exists()).await;
+    a.shutdown().await;
+    drop(a);
+    let moved = h.root(1).with_file_name("moved-away");
+    std::fs::rename(h.root(1), &moved).unwrap();
+    let a = Node::start(
+        h.config(&Spec::rw(1, &[2])),
+        Arc::new(h.net.endpoint(dev(1))),
+    )
+    .await
+    .expect("node starts with a detached share");
+    assert!(!h.root(1).exists(), "share root was re-created");
+    assert!(live(&a, "keep.txt"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.root(2).join("keep.txt").exists());
+    // Re-attaching the folder resumes syncing.
+    std::fs::rename(&moved, h.root(1)).unwrap();
+    write(&h.root(1), "after.txt", b"back");
+    a.scan_now().await.unwrap();
+    wait_until("synced after re-attach", 10, || {
+        h.root(2).join("after.txt").exists()
+    })
+    .await;
+}
+
+// [S-PA-3] the collision check also guards the conflict path: a local tombstone for
+// `photo.nef`, a live local `Photo.NEF`, and a concurrent live remote `photo.nef`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn case_collision_blocked_against_local_tombstone() {
+    let h = Harness::new();
+    let peer = h.net.endpoint(dev(5));
+    let mut cfg = h.config(&case_insensitive_node(2, 5));
+    cfg.peers.clear(); // do not dial the fake peer until the local history is in place
+    let b = Node::start(cfg, Arc::new(h.net.endpoint(dev(2))))
+        .await
+        .unwrap();
+    write(&h.root(2), "photo.nef", b"old");
+    b.scan_now().await.unwrap();
+    std::fs::remove_file(h.root(2).join("photo.nef")).unwrap();
+    b.scan_now().await.unwrap();
+    write(&h.root(2), "Photo.NEF", b"local upper");
+    b.scan_now().await.unwrap();
+    assert!(!live(&b, "photo.nef") && live(&b, "Photo.NEF"));
+    b.shutdown().await;
+    drop(b);
+    let b = h.start(case_insensitive_node(2, 5)).await;
+    let _conn = fake_peer_sends(
+        &peer,
+        vec![empty_entry(dev(5), "photo.nef", EntryKind::File)],
+    )
+    .await;
+    wait_until("remote spelling blocked", 10, || {
+        !b.blocked(&SHARE).unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        !live(&b, "photo.nef"),
+        "phantom entry for the second spelling"
+    );
+    assert_eq!(
+        std::fs::read(h.root(2).join("Photo.NEF")).unwrap(),
+        b"local upper"
+    );
+}
+
+/// Files in a share's versions area: (path relative to it, content).
+fn versions(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let base = root.join(".synth").join("versions");
+    let mut v: Vec<_> = walkdir(&base)
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let rel = p
+                .strip_prefix(&base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, std::fs::read(&p).unwrap())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+// [S-TB-5] a file deleted by a peer is kept in the receiver's versions area.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_delete_keeps_version() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let _b = h.start(Spec::rw(2, &[1])).await;
+    write(&h.root(1), "notes/a.txt", b"v1");
+    scan_all(&[&a]).await;
+    wait_until("initial", 10, || h.root(2).join("notes/a.txt").exists()).await;
+    std::fs::remove_file(h.root(1).join("notes/a.txt")).unwrap();
+    scan_all(&[&a]).await;
+    wait_until("deleted on B", 10, || {
+        !h.root(2).join("notes/a.txt").exists()
+    })
+    .await;
+    let v = versions(&h.root(2));
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(
+        v[0].0.starts_with("notes/a~") && v[0].0.ends_with(".txt"),
+        "{v:?}"
+    );
+    assert_eq!(v[0].1, b"v1");
+    assert!(
+        versions(&h.root(1)).is_empty(),
+        "the deleting device keeps nothing extra"
+    );
+}
+
+// [S-TB-5] a file replaced by a newer remote version keeps its old content as a version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_overwrite_keeps_version() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let _b = h.start(Spec::rw(2, &[1])).await;
+    write(&h.root(1), "a.txt", b"version one");
+    scan_all(&[&a]).await;
+    wait_until("initial", 10, || h.root(2).join("a.txt").exists()).await;
+    write(&h.root(1), "a.txt", b"version two, longer");
+    scan_all(&[&a]).await;
+    wait_until("updated on B", 10, || {
+        std::fs::read(h.root(2).join("a.txt")).unwrap() == b"version two, longer"
+    })
+    .await;
+    let v = versions(&h.root(2));
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].1, b"version one");
+}
+
+// [S-TB-5] keep_versions_days = 0 turns the versions area off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn versions_disabled_with_zero_days() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let mut cfg = h.config(&Spec::rw(2, &[1]));
+    cfg.shares[0].keep_versions_days = 0;
+    let _b = Node::start(cfg, Arc::new(h.net.endpoint(dev(2))))
+        .await
+        .unwrap();
+    write(&h.root(1), "a.txt", b"x");
+    scan_all(&[&a]).await;
+    wait_until("initial", 10, || h.root(2).join("a.txt").exists()).await;
+    std::fs::remove_file(h.root(1).join("a.txt")).unwrap();
+    scan_all(&[&a]).await;
+    wait_until("deleted on B", 10, || !h.root(2).join("a.txt").exists()).await;
+    assert!(versions(&h.root(2)).is_empty());
+}
+
+// [S-SM-3] [S-SM-5] [S-SM-4] what a scan could not read, and a detached share, are reported,
+// and the report clears once the cause is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reports_scan_problems() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    write(&h.root(1), "d/inner.txt", b"y");
+    write(&h.root(1), "fine.txt", b"z");
+    a.scan_now().await.unwrap();
+    assert!(a.problems(&SHARE).unwrap().is_empty());
+    assert_eq!(a.detached(&SHARE), None);
+    // A new file that cannot be read (an unchanged indexed file is not re-read, so it would
+    // not be a problem), and a directory that cannot be listed.
+    write(&h.root(1), "locked.txt", b"x");
+    let (Some(g1), Some(g2)) = (
+        Unreadable::make(&h.root(1).join("locked.txt")),
+        Unreadable::make(&h.root(1).join("d")),
+    ) else {
+        eprintln!("skipped: running with privileges that ignore permissions");
+        return;
+    };
+    a.scan_now().await.unwrap();
+    let p = a.problems(&SHARE).unwrap();
+    let paths: Vec<&str> = p.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths, vec!["d", "locked.txt"], "{p:?}");
+    assert!(p.iter().all(|(_, why)| !why.is_empty()));
+    drop((g1, g2));
+    a.scan_now().await.unwrap();
+    assert!(a.problems(&SHARE).unwrap().is_empty());
+    std::fs::rename(h.root(1), h.root(1).with_file_name("gone")).unwrap();
+    assert!(
+        a.detached(&SHARE)
+            .is_some_and(|why| why.contains("not available"))
+    );
+}
+
+// [S-TB-6] a peer that suddenly deletes most of the share (wiped folder, bad restore, wrong
+// drive) does not get its deletions applied here until an operator accepts them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mass_delete_from_peer_is_held() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let b = h.start(Spec::rw(2, &[1])).await;
+    for i in 0..20 {
+        write(
+            &h.root(1),
+            &format!("f{i:02}.txt"),
+            format!("{i}").as_bytes(),
+        );
+    }
+    scan_all(&[&a]).await;
+    wait_until("initial", 10, || tree(&h.root(2)).len() == 20).await;
+    for i in 0..15 {
+        std::fs::remove_file(h.root(1).join(format!("f{i:02}.txt"))).unwrap();
+    }
+    write(&h.root(1), "new.txt", b"still syncs");
+    scan_all(&[&a]).await;
+    wait_until("held", 10, || b.held(&SHARE).unwrap().is_some()).await;
+    wait_until("other changes still sync", 10, || {
+        h.root(2).join("new.txt").exists()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(tree(&h.root(2)).len(), 21, "deletions were applied");
+    let why = b.held(&SHARE).unwrap().unwrap();
+    assert!(why.contains("15"), "{why}");
+    b.accept_deletes(&SHARE).unwrap();
+    wait_until("accepted deletions applied", 10, || {
+        tree(&h.root(2)).len() == 6
+    })
+    .await;
+    assert_eq!(b.held(&SHARE).unwrap(), None);
+}
+
+// [S-TB-6] ordinary deletions are not held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_delete_is_not_held() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let b = h.start(Spec::rw(2, &[1])).await;
+    for i in 0..20 {
+        write(&h.root(1), &format!("f{i:02}.txt"), b"x");
+    }
+    scan_all(&[&a]).await;
+    wait_until("initial", 10, || tree(&h.root(2)).len() == 20).await;
+    for i in 0..9 {
+        std::fs::remove_file(h.root(1).join(format!("f{i:02}.txt"))).unwrap();
+    }
+    scan_all(&[&a]).await;
+    wait_until("deleted", 10, || tree(&h.root(2)).len() == 11).await;
+    assert_eq!(b.held(&SHARE).unwrap(), None);
+}
+
+// [S-SM-2] a filesystem change is picked up promptly by the watcher, without waiting for the
+// periodic scan (here one hour) and without an explicit scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watcher_triggers_scan_without_waiting_for_interval() {
+    let h = Harness::new();
+    let mut ca = h.config(&Spec::rw(1, &[2]));
+    ca.watch = true;
+    let _a = Node::start(ca, Arc::new(h.net.endpoint(dev(1))))
+        .await
+        .unwrap();
+    let _b = h.start(Spec::rw(2, &[1])).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write(&h.root(1), "watched/new.txt", b"noticed");
+    wait_until("B receives a change nobody scanned for", 10, || {
+        std::fs::read(h.root(2).join("watched/new.txt"))
+            .ok()
+            .as_deref()
+            == Some(b"noticed")
     })
     .await;
 }

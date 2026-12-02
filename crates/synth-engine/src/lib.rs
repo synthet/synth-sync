@@ -9,12 +9,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use synth_core::{DeviceId, FileEntry, RelPath, ShareId};
+use synth_core::{DeviceId, FileEntry, IgnoreSet, RelPath, ShareId};
 use synth_store::Store;
 use synth_transport::{Connection, PeerAddr, Transport};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
+mod fswatch;
 mod net;
 mod pull;
 mod scan;
@@ -41,6 +42,28 @@ pub struct ShareConfig {
     /// Force case-insensitive collision checks; `None` = probe the filesystem ([S-PA-3]).
     #[serde(default)]
     pub case_insensitive: Option<bool>,
+    /// Ignore patterns, applied on top of the built-in defaults ([S-IG-1]).
+    #[serde(default)]
+    pub ignore: Vec<String>,
+    /// Days to keep files that sync deleted or replaced; 0 disables the versions area
+    /// ([S-TB-5]).
+    #[serde(default = "default_keep_versions_days")]
+    pub keep_versions_days: u32,
+    /// Hold incoming deletions when one pass would delete more than this share of live files
+    /// (and at least [`MASS_DELETE_MIN`] of them); 100 disables the hold ([S-TB-6]).
+    #[serde(default = "default_max_delete_percent")]
+    pub max_delete_percent: u8,
+}
+
+pub fn default_max_delete_percent() -> u8 {
+    50
+}
+
+/// Deletions below this count are never held, so small shares sync normally.
+pub const MASS_DELETE_MIN: usize = 10;
+
+pub fn default_keep_versions_days() -> u32 {
+    30
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +78,10 @@ pub struct NodeConfig {
     pub dial_interval: Duration,
     #[serde(with = "secs")]
     pub pull_interval: Duration,
+    /// Watch share folders for changes and scan soon after one, instead of waiting for
+    /// `scan_interval` ([S-SM-2]: hints only; the periodic scan stays the safety net).
+    #[serde(default)]
+    pub watch: bool,
 }
 
 mod secs {
@@ -96,6 +123,7 @@ struct ConnHandle {
 
 struct ShareRt {
     cfg: ShareConfig,
+    ignore: IgnoreSet,
     lock: tokio::sync::Mutex<()>,
     case_insensitive: bool,
 }
@@ -112,6 +140,11 @@ pub(crate) struct Inner {
     pull_notify: Notify,
     scan_notify: Notify,
     tasks: Mutex<JoinSet<()>>,
+    watchers: Mutex<Vec<notify::RecommendedWatcher>>,
+    /// When each share last received index entries ([S-TB-6] settle time).
+    last_index: Mutex<HashMap<ShareId, std::time::Instant>>,
+    /// When recent deletions were applied per share ([S-TB-6] window).
+    recent_deletes: Mutex<HashMap<ShareId, std::collections::VecDeque<std::time::Instant>>>,
     pub stats: Stats,
 }
 
@@ -161,6 +194,30 @@ impl Inner {
     }
 }
 
+fn held_key(share: &ShareId) -> String {
+    format!("held_deletes:{share}")
+}
+
+fn accept_key(share: &ShareId) -> String {
+    format!("accept_deletes:{share}")
+}
+
+/// Why deletions for `share` are held ([S-TB-6]); readable from any process using the index.
+pub fn held_reason(store: &Store, share: &ShareId) -> Result<Option<String>> {
+    Ok(store
+        .meta_get(&held_key(share))?
+        .map(|b| String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// Release a current hold ([S-TB-6]). Errors when nothing is held, so an accept can never
+/// pre-authorise a future mass deletion.
+pub fn accept_held_deletes(store: &Store, share: &ShareId) -> Result<()> {
+    if held_reason(store, share)?.is_none() {
+        anyhow::bail!("no deletions are held for share {share}");
+    }
+    store.meta_set(&accept_key(share), b"1")
+}
+
 fn probe_case_insensitive(root: &std::path::Path) -> bool {
     let dir = root.join(synth_core::path::RESERVED_DIR);
     if std::fs::create_dir_all(&dir).is_err() {
@@ -185,16 +242,28 @@ impl Node {
         // Re-evaluate every remote row after restart: retries anything left half done.
         let mut shares = HashMap::new();
         for s in &cfg.shares {
-            std::fs::create_dir_all(&s.root)
-                .with_context(|| format!("create {}", s.root.display()))?;
+            // A share with no index yet is new: create its folder and marker. A share with an
+            // index whose folder or marker is missing stays detached; scans and pulls refuse to
+            // touch it ([S-SM-2]) until the folder is back.
+            if store.list(&s.id)?.is_empty() {
+                std::fs::create_dir_all(s.root.join(synth_core::path::RESERVED_DIR))
+                    .with_context(|| format!("create {}", s.root.display()))?;
+            } else if let Err(e) = synth_fs::check_share_root(&s.root) {
+                tracing::error!(share = %s.id, "share detached, not syncing it: {e:#}");
+            }
             store.mark_all_remote_dirty(&s.id)?;
+            let attached = synth_fs::check_share_root(&s.root).is_ok();
             let ci = s
                 .case_insensitive
-                .unwrap_or_else(|| probe_case_insensitive(&s.root));
+                .unwrap_or_else(|| !attached || probe_case_insensitive(&s.root));
+            let ignore = IgnoreSet::with_defaults(s.ignore.iter().map(String::as_str))
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("ignore patterns of share {}", s.id))?;
             shares.insert(
                 s.id,
                 ShareRt {
                     cfg: s.clone(),
+                    ignore,
                     lock: tokio::sync::Mutex::new(()),
                     case_insensitive: ci,
                 },
@@ -213,15 +282,27 @@ impl Node {
             pull_notify: Notify::new(),
             scan_notify: Notify::new(),
             tasks: Mutex::new(JoinSet::new()),
+            watchers: Mutex::new(Vec::new()),
+            last_index: Mutex::new(HashMap::new()),
+            recent_deletes: Mutex::new(HashMap::new()),
             stats: Stats::default(),
         });
         let node = Node(inner.clone());
-        // [S-SM-2] full scan at startup, before talking to anyone.
-        node.scan_now().await?;
+        // [S-SM-2] full scan at startup, before talking to anyone. A share that cannot be
+        // scanned (detached, [S-SM-4]) is logged and left alone; the others still sync.
+        for id in node.0.shares.keys().copied().collect::<Vec<_>>() {
+            if let Err(e) = scan::scan_share(&node.0, &id).await {
+                tracing::error!(share = %id, "initial scan failed: {e:#}");
+            }
+        }
         inner.spawn(net::accept_loop(inner.clone()));
         inner.spawn(net::dial_loop(inner.clone()));
+        if inner.cfg.watch {
+            *inner.watchers.lock().unwrap() = fswatch::start(&inner);
+        }
         inner.spawn(scan::scan_loop(inner.clone()));
         inner.spawn(pull::pull_loop(inner.clone()));
+        inner.spawn(pull::versions_loop(inner.clone()));
         Ok(node)
     }
 
@@ -260,6 +341,31 @@ impl Node {
         self.0.store().list(share)
     }
 
+    /// Paths the last scan could not read or list, with the reason ([S-SM-5]).
+    pub fn problems(&self, share: &ShareId) -> Result<Vec<(String, String)>> {
+        self.0.store().local_problems(share)
+    }
+
+    /// Why incoming deletions for a share are held ([S-TB-6]), or `None`.
+    pub fn held(&self, share: &ShareId) -> Result<Option<String>> {
+        held_reason(&self.0.store(), share)
+    }
+
+    /// Let the held deletions of a share proceed on the next pull pass ([S-TB-6]).
+    pub fn accept_deletes(&self, share: &ShareId) -> Result<()> {
+        accept_held_deletes(&self.0.store(), share)?;
+        self.0.pull_notify.notify_one();
+        Ok(())
+    }
+
+    /// Why a share is detached ([S-SM-4]), or `None` while it is attached.
+    pub fn detached(&self, share: &ShareId) -> Option<String> {
+        let rt = self.0.shares.get(share)?;
+        synth_fs::check_share_root(&rt.cfg.root)
+            .err()
+            .map(|e| format!("{e:#}"))
+    }
+
     pub fn blocked(&self, share: &ShareId) -> Result<Vec<(String, String)>> {
         self.0.store().blocked(share)
     }
@@ -278,6 +384,7 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        self.0.watchers.lock().unwrap().clear();
         let conns: Vec<_> = self
             .0
             .conns

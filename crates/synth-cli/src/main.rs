@@ -1,15 +1,16 @@
 //! `synth-sync` command-line interface (Phase 1 spike).
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 use synth_core::{DeviceId, ShareId};
-use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig};
-use synth_transport::{PeerAddr, Transport};
-use synth_transport_iroh::{IrohOptions, IrohTransport, device_id_for, generate_secret};
+use synth_engine::{Member, Role, ShareConfig};
+use synth_transport::PeerAddr;
+use synth_transport_iroh::{device_id_for, generate_secret};
+
+use synth_cli::config::{FileConfig, abs, default_scan, home_dir, load, save};
+use synth_cli::{instance, keyacl, run};
 
 #[derive(Parser)]
 #[command(
@@ -23,7 +24,7 @@ struct Cli {
         long,
         global = true,
         env = "SYNTH_HOME",
-        default_value = "~/.synth-sync"
+        default_value = synth_cli::config::DEFAULT_HOME
     )]
     home: String,
     #[command(subcommand)]
@@ -46,6 +47,24 @@ enum Cmd {
     Share(ShareCmd),
     #[command(subcommand)]
     Peer(PeerCmd),
+    #[command(subcommand)]
+    Key(KeyCmd),
+    /// Copy synth-sync and synth-sync-tray into the per-user Programs folder and register the
+    /// tray to start at logon from there (Windows). Run it on each PC itself, never remotely.
+    Install {
+        /// Also start the tray now.
+        #[arg(long)]
+        start: bool,
+        /// Do not create the "Synth Sync" desktop shortcut.
+        #[arg(long)]
+        no_shortcut: bool,
+        /// Only update the programs, icon and shortcut; leave start at logon as it is.
+        #[arg(long)]
+        no_autostart: bool,
+    },
+    /// Start the tray app (which runs the sync node) at logon (Windows).
+    #[command(subcommand)]
+    Autostart(AutostartCmd),
     /// Configure a user-operated relay (self-hosted iroh-relay URL).
     RelayAdd { url: String },
     /// Run the sync daemon in the foreground.
@@ -75,6 +94,39 @@ enum ShareCmd {
         role: RoleArg,
     },
     List,
+    /// Let deletions held by the mass-deletion guard proceed ([S-TB-6]). Check the other
+    /// devices first: this deletes the files here too (they stay in the versions area).
+    AcceptDeletes {
+        id: String,
+    },
+    /// Add ignore patterns to a share (see `specs/sync-semantics.md` [S-IG-2] for the syntax).
+    /// Built-in defaults always apply. Restart the daemon to pick up changes.
+    Ignore {
+        id: String,
+        #[arg(required = true)]
+        patterns: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutostartCmd {
+    /// Register a per-user logon task for synth-sync-tray (no admin rights needed).
+    Install {
+        /// The tray executable; defaults to synth-sync-tray next to this program.
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        /// Also start it now.
+        #[arg(long)]
+        start: bool,
+    },
+    Uninstall,
+    Status,
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Restrict secret.key to this user (Windows: plus SYSTEM and Administrators).
+    Protect,
 }
 
 #[derive(Subcommand)]
@@ -82,9 +134,10 @@ enum PeerCmd {
     /// Add a peer device and give it access to a share.
     Add {
         id: String,
-        /// Address(es) where the peer can be reached directly (IP:port).
+        /// Where the peer can be reached: IP:port, or host:port (e.g. pc.lan:47910), which is
+        /// resolved at every dial so a changed DHCP address is still found. Repeatable.
         #[arg(long)]
-        addr: Vec<SocketAddr>,
+        addr: Vec<String>,
         #[arg(long)]
         share: String,
         #[arg(long, value_enum, default_value_t = RoleArg::Rw)]
@@ -107,56 +160,6 @@ impl From<RoleArg> for Role {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct FileConfig {
-    name: String,
-    device_id: DeviceId,
-    listen: Vec<SocketAddr>,
-    #[serde(default)]
-    relays: Vec<String>,
-    shares: Vec<ShareConfig>,
-    peers: Vec<PeerAddr>,
-    #[serde(default = "default_scan")]
-    scan_interval_secs: f64,
-}
-fn default_scan() -> f64 {
-    10.0
-}
-
-fn home_dir(s: &str) -> PathBuf {
-    if let Some(rest) = s.strip_prefix("~/")
-        && let Some(h) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(h).join(rest);
-    }
-    PathBuf::from(s)
-}
-
-fn load(home: &Path) -> Result<FileConfig> {
-    let p = home.join("config.json");
-    let s = std::fs::read_to_string(&p)
-        .with_context(|| format!("read {} (run `synth-sync init`)", p.display()))?;
-    Ok(serde_json::from_str(&s)?)
-}
-
-fn save(home: &Path, c: &FileConfig) -> Result<()> {
-    let tmp = home.join("config.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(c)?)?;
-    std::fs::rename(tmp, home.join("config.json"))?;
-    Ok(())
-}
-
-fn load_secret(home: &Path) -> Result<[u8; 32]> {
-    let s = std::fs::read_to_string(home.join("secret.key"))?;
-    let v = hex::decode(s.trim())?;
-    v.try_into().map_err(|_| anyhow::anyhow!("bad secret.key"))
-}
-
-fn abs(p: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(p)?;
-    Ok(std::fs::canonicalize(p)?)
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -176,11 +179,8 @@ async fn main() -> Result<()> {
             let secret = generate_secret();
             let key = home.join("secret.key");
             std::fs::write(&key, hex::encode(secret))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
-            }
+            keyacl::restrict(&key)?;
+            keyacl::verify(&key)?;
             let id = device_id_for(&secret);
             save(
                 &home,
@@ -197,6 +197,65 @@ async fn main() -> Result<()> {
             println!("{id}");
         }
         Cmd::Id => println!("{}", load(&home)?.device_id),
+        Cmd::Install {
+            start,
+            no_shortcut,
+            no_autostart,
+        } => {
+            let dir = synth_cli::logon::install_dir()
+                .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set"))?;
+            let src = std::env::current_exe()?
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| anyhow::anyhow!("cannot locate this executable's folder"))?;
+            for f in synth_cli::logon::install_files(&src, &dir)? {
+                println!("installed {}", f.display());
+            }
+            let tray = dir.join(synth_cli::logon::PROGRAMS[1]);
+            let icon = dir.join("synth-sync.ico");
+            std::fs::write(&icon, synth_cli::tray_state::APP_ICO)?;
+            println!("installed {}", icon.display());
+            if !no_shortcut {
+                let lnk = synth_cli::shortcut::desktop_dir()?.join("Synth Sync.lnk");
+                let home_abs = std::path::absolute(&home)?;
+                synth_cli::shortcut::create(
+                    &lnk,
+                    &tray,
+                    &format!("--home \"{}\"", home_abs.display()),
+                    &icon,
+                    &dir,
+                )?;
+                println!("desktop shortcut {}", lnk.display());
+            }
+            if no_autostart {
+                println!("start at logon: left unchanged");
+            } else {
+                println!(
+                    "start at logon: {}",
+                    synth_cli::logon::install(&home, Some(tray), start)?
+                );
+            }
+        }
+        Cmd::Autostart(AutostartCmd::Install { exe, start }) => {
+            println!(
+                "installed {}",
+                synth_cli::logon::install(&home, exe, start)?
+            );
+        }
+        Cmd::Autostart(AutostartCmd::Uninstall) => {
+            println!("removed {}", synth_cli::logon::uninstall(&home)?);
+        }
+        Cmd::Autostart(AutostartCmd::Status) => {
+            let name = synth_cli::logon::task_name(&home);
+            let on = synth_cli::logon::is_installed(&home);
+            println!("{name}: {}", if on { "installed" } else { "not installed" });
+        }
+        Cmd::Key(KeyCmd::Protect) => {
+            let key = home.join("secret.key");
+            keyacl::restrict(&key)?;
+            keyacl::verify(&key)?;
+            println!("{} restricted", key.display());
+        }
         Cmd::Share(ShareCmd::Create { path }) => {
             let mut c = load(&home)?;
             let id = ShareId::random();
@@ -206,6 +265,9 @@ async fn main() -> Result<()> {
                 members: vec![],
                 self_role: Role::ReadWrite,
                 case_insensitive: None,
+                ignore: vec![],
+                keep_versions_days: 30,
+                max_delete_percent: 50,
             });
             save(&home, &c)?;
             println!("{id}");
@@ -222,19 +284,46 @@ async fn main() -> Result<()> {
                 members: vec![],
                 self_role: role.into(),
                 case_insensitive: None,
+                ignore: vec![],
+                keep_versions_days: 30,
+                max_delete_percent: 50,
             });
             save(&home, &c)?;
         }
         Cmd::Share(ShareCmd::List) => {
             for s in load(&home)?.shares {
                 println!(
-                    "{}  {}  {:?}  members={}",
+                    "{}  {}  {:?}  members={}  ignore={:?}",
                     s.id,
                     s.root.display(),
                     s.self_role,
-                    s.members.len()
+                    s.members.len(),
+                    s.ignore
                 );
             }
+        }
+        Cmd::Share(ShareCmd::AcceptDeletes { id }) => {
+            let id: ShareId = id.parse()?;
+            let store = synth_store::Store::open(&home.join("index.db"))?;
+            synth_engine::accept_held_deletes(&store, &id)?;
+            println!("accepted; the running daemon applies the deletions on its next pull pass");
+        }
+        Cmd::Share(ShareCmd::Ignore { id, patterns }) => {
+            let mut c = load(&home)?;
+            let id: ShareId = id.parse()?;
+            synth_core::IgnoreSet::new(patterns.iter().map(String::as_str))
+                .map_err(anyhow::Error::msg)?;
+            let s = c
+                .shares
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown share {id}"))?;
+            for p in patterns {
+                if !s.ignore.contains(&p) {
+                    s.ignore.push(p);
+                }
+            }
+            save(&home, &c)?;
         }
         Cmd::Peer(PeerCmd::Add {
             id,
@@ -255,24 +344,31 @@ async fn main() -> Result<()> {
                 device: dev,
                 role: role.into(),
             });
+            let (addrs, hosts) = synth_cli::config::split_peer_addrs(&addr)?;
             match c.peers.iter_mut().find(|p| p.id == dev) {
                 Some(p) => {
-                    for a in addr {
+                    for a in addrs {
                         if !p.addrs.contains(&a) {
                             p.addrs.push(a);
+                        }
+                    }
+                    for h in hosts {
+                        if !p.hosts.contains(&h) {
+                            p.hosts.push(h);
                         }
                     }
                 }
                 None => c.peers.push(PeerAddr {
                     id: dev,
-                    addrs: addr,
+                    addrs,
+                    hosts,
                 }),
             }
             save(&home, &c)?;
         }
         Cmd::Peer(PeerCmd::List) => {
             for p in load(&home)?.peers {
-                println!("{}  {:?}", p.id, p.addrs);
+                println!("{}  {:?}  {:?}", p.id, p.addrs, p.hosts);
             }
         }
         Cmd::RelayAdd { url } => {
@@ -289,37 +385,13 @@ async fn main() -> Result<()> {
 }
 
 async fn daemon(home: &Path, status_every: u64) -> Result<()> {
-    let c = load(home)?;
-    let secret = load_secret(home)?;
-    if device_id_for(&secret) != c.device_id {
-        bail!("secret.key does not match config device_id");
-    }
-    let transport = Arc::new(
-        IrohTransport::bind(
-            secret,
-            IrohOptions {
-                bind: c.listen.clone(),
-                relays: c.relays.clone(),
-            },
-        )
-        .await?,
-    );
-    let policy = if c.relays.is_empty() {
-        "private: no discovery, no relays, direct addresses only".to_string()
-    } else {
-        format!("private + user relays {:?}: no discovery", c.relays)
+    let Some(_instance) = instance::acquire(home)? else {
+        bail!(
+            "synth-sync is already running for {} (daemon or tray)",
+            home.display()
+        );
     };
-    tracing::info!(device = %c.device_id, listen = ?transport.local_addrs(), %policy, "starting");
-    let cfg = NodeConfig {
-        name: c.name.clone(),
-        db_path: home.join("index.db"),
-        shares: c.shares.clone(),
-        peers: c.peers.clone(),
-        scan_interval: Duration::from_secs_f64(c.scan_interval_secs),
-        dial_interval: Duration::from_secs(2),
-        pull_interval: Duration::from_secs(2),
-    };
-    let node = Node::start(cfg, transport).await?;
+    let run::Running { node, config: c } = run::start(home).await?;
     let mut tick = tokio::time::interval(Duration::from_secs(status_every.max(1)));
     loop {
         tokio::select! {
@@ -346,10 +418,16 @@ fn status(home: &Path, json: bool) -> Result<()> {
         let live: Vec<_> = entries.iter().filter(|e| !e.deleted).collect();
         let bytes: u64 = live.iter().map(|e| e.size).sum();
         let blocked = store.blocked(&s.id)?;
+        let problems = store.local_problems(&s.id)?;
+        let detached = synth_fs::check_share_root(&s.root)
+            .err()
+            .map(|e| format!("{e:#}"));
         out.push(serde_json::json!({
             "share": s.id.to_string(), "root": s.root, "role": format!("{:?}", s.self_role),
+            "attached": detached.is_none(), "detached": detached,
             "live_entries": live.len(), "tombstones": entries.len() - live.len(), "bytes": bytes,
-            "blocked": blocked,
+            "blocked": blocked, "problems": problems,
+            "held_deletes": synth_engine::held_reason(&store, &s.id)?,
         }));
     }
     if json {
@@ -357,9 +435,22 @@ fn status(home: &Path, json: bool) -> Result<()> {
     } else {
         for o in out {
             println!(
-                "{} {} live={} tombstones={} bytes={} blocked={}",
-                o["share"], o["root"], o["live_entries"], o["tombstones"], o["bytes"], o["blocked"]
+                "{} {} attached={} live={} tombstones={} bytes={} blocked={} problems={}",
+                o["share"],
+                o["root"],
+                o["attached"],
+                o["live_entries"],
+                o["tombstones"],
+                o["bytes"],
+                o["blocked"],
+                o["problems"]
             );
+            if let Some(why) = o["detached"].as_str() {
+                println!("  detached: {why}");
+            }
+            if let Some(why) = o["held_deletes"].as_str() {
+                println!("  held: {why}");
+            }
         }
     }
     Ok(())

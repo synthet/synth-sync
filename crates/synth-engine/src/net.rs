@@ -196,18 +196,35 @@ async fn control(
                 if let Err(e) = inner.store().put_remote(&share, &peer, &entries) {
                     break Err(e);
                 }
+                inner
+                    .last_index
+                    .lock()
+                    .unwrap()
+                    .insert(share, std::time::Instant::now());
                 inner.pull_notify.notify_one();
             }
             Ok(Some(_)) => {}
             Ok(None) => break Ok(()),
             Err(e) => {
-                tracing::warn!(%peer, "malformed message, closing connection: {e:#}");
+                // A closed or lost connection (including the duplicate that [S-IX-4] closes) is
+                // routine; only a frame that does not decode is a protocol violation.
+                if conn_lost(&e) {
+                    tracing::debug!(%peer, "control stream ended: {e:#}");
+                } else {
+                    tracing::warn!(%peer, "malformed message, closing connection: {e:#}");
+                }
                 break Err(e);
             }
         }
     };
     sender.abort();
     res
+}
+
+/// Did reading fail because the stream or connection went away (an I/O error), rather than
+/// because the peer sent bytes that do not decode?
+fn conn_lost(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<std::io::Error>())
 }
 
 /// [S-IX-2]: full index first, then increments.

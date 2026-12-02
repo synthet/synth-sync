@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title description">
+  <title id="title">Synth Sync — 16 px simplification</title>
+  <desc id="description">Hand-simplified loop: flat silver, ring 128 units wide, large arrow heads.</desc>
+  <g id="foundation">
+    <rect x="64" y="64" width="896" height="896" rx="184" fill="#101014"/>
+  </g>
+  <g id="glyph" fill="#A9B7C6">
+    <path d="M 302.3,365.2 A 256,256 0 0 1 599.6,271.4 L 555.8,391.7 A 128,128 0 0 0 407.1,438.6 Z"/>
+    <path d="M 528.4,466.9 L 610.5,241.4 L 699.8,472.1 Z"/>
+    <path d="M 721.7,658.8 A 256,256 0 0 1 424.4,752.6 L 468.2,632.3 A 128,128 0 0 0 616.9,585.4 Z"/>
+    <path d="M 495.6,557.1 L 413.5,782.6 L 324.2,551.9 Z"/>
+  </g>
+</svg>
