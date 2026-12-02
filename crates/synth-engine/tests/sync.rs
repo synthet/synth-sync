@@ -327,10 +327,17 @@ async fn concurrent_edits_preserve_both() {
         "loser preserved"
     );
     assert!(Stats::get(&a.stats().conflicts) + Stats::get(&b.stats().conflicts) >= 1);
-    // Converged indexes are identical too (same merged vector on both).
+    // [S-RC-3] Indexes converge too: the winner adopts the loser's merged entry once it
+    // arrives. Disk contents can match slightly before that index update lands, so wait.
+    wait_until("indexes converge to the merged entry", 10, || {
+        a.entry(&SHARE, "doc.txt").unwrap() == b.entry(&SHARE, "doc.txt").unwrap()
+    })
+    .await;
     let ea = a.entry(&SHARE, "doc.txt").unwrap().unwrap();
-    let eb = b.entry(&SHARE, "doc.txt").unwrap().unwrap();
-    assert_eq!(ea, eb);
+    let ta = tree(&h.root(1));
+    assert_eq!(ta, tree(&h.root(2)), "disks still identical");
+    assert_eq!(conflict_copies(&ta).len(), 1, "exactly one conflict copy");
+    assert!(ea.hash == *blake3::hash(b"edited on B (later mtime)").as_bytes());
 }
 
 // [S-RC-2] rule 1: a concurrent edit beats a delete, whatever the mtimes.
@@ -1290,4 +1297,50 @@ async fn watcher_triggers_scan_without_waiting_for_interval() {
             == Some(b"noticed")
     })
     .await;
+}
+
+// [S-CT-2] [S-CT-3] multi-source: a file held by two peers downloads from both, verified per
+// block. Which index C receives first is a race, so the split is printed, not asserted;
+// conservation (served == fetched) and content are asserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_source_download() {
+    let h = Harness::new();
+    h.net.set_link(dev(1), dev(3), false);
+    h.net.set_link(dev(2), dev(3), false);
+    let a = h.start(Spec::rw(1, &[2, 3])).await;
+    let b = h.start(Spec::rw(2, &[1, 3])).await;
+    let data = big(24 * BLOCK_SIZE as usize, 3);
+    write(&h.root(1), "shoot/raw.nef", &data);
+    scan_all(&[&a]).await;
+    wait_until("B has it", 20, || {
+        std::fs::read(h.root(2).join("shoot/raw.nef"))
+            .ok()
+            .as_deref()
+            == Some(&data[..])
+    })
+    .await;
+    let (sa0, sb0) = (
+        Stats::get(&a.stats().blocks_served),
+        Stats::get(&b.stats().blocks_served),
+    );
+    let c = h.start(Spec::rw(3, &[1, 2])).await;
+    h.net.set_link(dev(1), dev(3), true);
+    h.net.set_link(dev(2), dev(3), true);
+    wait_until("C has it", 20, || {
+        std::fs::read(h.root(3).join("shoot/raw.nef"))
+            .ok()
+            .as_deref()
+            == Some(&data[..])
+    })
+    .await;
+    let sa = Stats::get(&a.stats().blocks_served) - sa0;
+    let sb = Stats::get(&b.stats().blocks_served) - sb0;
+    let fetched = Stats::get(&c.stats().blocks_fetched);
+    println!("C fetched {fetched} blocks: {sa} from A, {sb} from B");
+    assert_eq!(fetched, 24);
+    assert_eq!(
+        sa + sb,
+        fetched,
+        "every fetched block was served exactly once"
+    );
 }

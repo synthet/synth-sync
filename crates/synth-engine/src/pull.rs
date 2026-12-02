@@ -449,6 +449,79 @@ fn index_collision(
 }
 
 /// Assemble `e` in the staging area, reusing verified local data ([S-CT-3], [S-CT-4]).
+/// Block requests in flight per file. One request per round trip capped the engine at about
+/// 30% of raw transport throughput; a small window hides the latency without large buffers
+/// (at most this many 1 MiB blocks are held in memory per file).
+pub const FETCH_WINDOW: usize = 8;
+
+/// Peers to ask for block `i`, rotated so consecutive blocks start at different peers.
+fn source_order(i: u32, sources: &[DeviceId]) -> impl Iterator<Item = DeviceId> + '_ {
+    let n = sources.len().max(1);
+    (0..sources.len()).map(move |k| sources[(i as usize + k) % n])
+}
+
+/// Fetch every missing block, up to [`FETCH_WINDOW`] at a time. Block `i` is asked of the
+/// sources starting at `i mod n`, so a file held by several peers downloads from all of them
+/// (multi-source transfer). Each block is verified against its hash before it is written
+/// ([S-CT-3]), so a wrong or malicious peer can only cost a retry, never corrupt data.
+async fn fetch_blocks(
+    inner: &Arc<Inner>,
+    share: &ShareId,
+    e: &FileEntry,
+    sources: &[DeviceId],
+    have: &[bool],
+    staged: &std::path::Path,
+) -> Result<()> {
+    let missing: Vec<u32> = (0..e.blocks.len() as u32)
+        .filter(|i| !have[*i as usize])
+        .collect();
+    let mut pending = missing.into_iter();
+    let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+    let spawn_one = |tasks: &mut tokio::task::JoinSet<Result<()>>, i: u32| {
+        let (inner, share, hash, want) = (inner.clone(), *share, e.hash, e.blocks[i as usize]);
+        let (sources, staged, path) = (sources.to_vec(), staged.to_path_buf(), e.path.clone());
+        tasks.spawn(async move {
+            for p in source_order(i, &sources) {
+                let Some(conn) = inner.conn_to(&p) else {
+                    continue;
+                };
+                match crate::net::request_block(&conn, share, hash, i).await {
+                    Ok(BlockResponse::Data(d)) if blake3::hash(&d).as_bytes() == &want => {
+                        let st = staged.clone();
+                        tokio::task::spawn_blocking(move || synth_fs::write_block(&st, i, &d))
+                            .await??;
+                        Stats::inc(&inner.stats.blocks_fetched);
+                        return Ok(());
+                    }
+                    Ok(other) => tracing::debug!(
+                        peer = %p, block = i, "block not served (data with bad hash: {})",
+                        matches!(other, BlockResponse::Data(_))
+                    ),
+                    Err(err) => {
+                        tracing::debug!(peer = %p, block = i, "block request failed: {err:#}")
+                    }
+                }
+            }
+            Err(anyhow!(
+                "block {i} of {path} unavailable from connected peers"
+            ))
+        });
+    };
+    for i in pending.by_ref().take(FETCH_WINDOW) {
+        spawn_one(&mut tasks, i);
+    }
+    while let Some(res) = tasks.join_next().await {
+        if let Err(err) = res.map_err(anyhow::Error::from).and_then(|r| r) {
+            tasks.abort_all();
+            return Err(err);
+        }
+        if let Some(i) = pending.next() {
+            spawn_one(&mut tasks, i);
+        }
+    }
+    Ok(())
+}
+
 async fn fetch(
     inner: &Arc<Inner>,
     share: &ShareId,
@@ -471,6 +544,9 @@ async fn fetch(
     }
     let (staged2, blocks, size) = (staged.clone(), e.blocks.clone(), e.size);
     let (have, reused) = tokio::task::spawn_blocking(move || -> Result<(Vec<bool>, u64)> {
+        // A partial download from an interrupted transfer is resumed from its verified
+        // blocks ([S-CT-4]); a staging file created just now has nothing worth checking.
+        let resuming = staged2.exists();
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -478,7 +554,11 @@ async fn fetch(
             .open(&staged2)?;
         f.set_len(size)?;
         drop(f);
-        let mut have = synth_fs::verified_blocks(&staged2, &blocks);
+        let mut have = if resuming {
+            synth_fs::verified_blocks(&staged2, &blocks)
+        } else {
+            vec![false; blocks.len()]
+        };
         let mut reused = 0;
         for src in &local_sources {
             for (i, want) in blocks.iter().enumerate() {
@@ -506,35 +586,7 @@ async fn fetch(
             sources.push(p);
         }
     }
-    for (i, want) in e.blocks.iter().enumerate() {
-        if have[i] {
-            continue;
-        }
-        let mut got = false;
-        for p in &sources {
-            let Some(conn) = inner.conn_to(p) else {
-                continue;
-            };
-            match crate::net::request_block(&conn, *share, e.hash, i as u32).await {
-                Ok(BlockResponse::Data(d)) if blake3::hash(&d).as_bytes() == want => {
-                    synth_fs::write_block(&staged, i as u32, &d)?;
-                    Stats::inc(&inner.stats.blocks_fetched);
-                    got = true;
-                    break;
-                }
-                Ok(other) => {
-                    tracing::debug!(peer = %p, block = i, "block not served: {:?}", matches!(other, BlockResponse::Data(_)))
-                }
-                Err(err) => tracing::debug!(peer = %p, block = i, "block request failed: {err:#}"),
-            }
-        }
-        if !got {
-            return Err(anyhow!(
-                "block {i} of {} unavailable from connected peers",
-                e.path
-            ));
-        }
-    }
+    fetch_blocks(inner, share, e, &sources, &have, &staged).await?;
     let staged2 = staged.clone();
     let (size, hash, _) =
         tokio::task::spawn_blocking(move || synth_fs::hash_file(&staged2)).await??;
@@ -543,4 +595,27 @@ async fn fetch(
         bail!("assembled file failed verification");
     }
     Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_order_rotates_and_covers_all_peers() {
+        let peers: Vec<DeviceId> = (1..=3).map(|n| DeviceId([n; 32])).collect();
+        for i in 0..6u32 {
+            let order: Vec<_> = source_order(i, &peers).collect();
+            assert_eq!(order.len(), 3);
+            assert_eq!(
+                order[0],
+                peers[i as usize % 3],
+                "block {i} starts at a rotated peer"
+            );
+            let mut sorted = order.clone();
+            sorted.sort();
+            assert_eq!(sorted, peers, "every peer is tried once as a fallback");
+        }
+        assert_eq!(source_order(5, &[]).count(), 0);
+    }
 }

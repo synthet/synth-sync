@@ -1,6 +1,6 @@
 # Transport scorecard: Iroh vs rust-libp2p
 
-**Date:** 2026-11-29 · **Versions:** iroh 1.5.0, libp2p 0.57.1 + libp2p-stream 0.5.0-alpha, rustc 1.97.0
+**Date:** 2026-11-29 (engine row updated 2026-12-02) · **Versions:** iroh 1.5.0, libp2p 0.57.1 + libp2p-stream 0.5.0-alpha, rustc 1.97.0
 **Machine:** 4-core Linux cloud container, loopback only. **Reproduce:** `benchmarks/transport-bench`,
 `scripts/e2e-lan.sh`, `scripts/license-inventory.py`, `scripts/analyze-strace.py`.
 
@@ -14,7 +14,7 @@ measure CPU cost of the QUIC stack, not network performance.
 | Connection setup (fresh pair → first stream echo), median | 4.5–5.0 ms | 3.2–3.8 ms | 3 runs × 20 pairs, `transport-bench` |
 | Throughput, 1 stream, 512 MiB | 3511–3605 Mbit/s | 2874–2970 Mbit/s | 3 runs, same workload |
 | Throughput, 8 streams, 512 MiB | 3704–3961 Mbit/s | 2813–2971 Mbit/s | 3 runs, same workload |
-| Synth Sync engine over the transport, 256 MiB file | 1076–1081 Mbit/s | not built | `bench_engine_sync_throughput`, 3 runs |
+| Synth Sync engine over the transport, 256 MiB file | 2038–2255 Mbit/s (was 1076–1235 before concurrent fetch) | not built | `bench_engine_sync_throughput`, 3 runs each |
 | Normal deps, minimal feature set (crates in `cargo tree`) | 221 | 186 | iroh `tls-ring` only; libp2p `tokio,quic,macros` + libp2p-stream |
 | Normal deps, NAT-traversal feature set | 230 | 236 | iroh defaults (adds portmapper); libp2p + `tcp,noise,yamux,mdns,kad,relay,dcutr,autonat,identify,upnp` |
 | Licenses (Linux normal deps) | all MIT/Apache/BSD-style; **review:** `webpki-roots` CDLA-Permissive-2.0 (CA list data) | all MIT/Apache/BSD-style; nothing to review | `license-inventory.py` logic over `cargo metadata` |
@@ -44,10 +44,16 @@ measure CPU cost of the QUIC stack, not network performance.
 1. **Both stacks are viable.** On loopback, Iroh moves about 20–30% more data per CPU second;
    libp2p sets up connections about 1 ms faster. Neither difference matters for a sync tool
    at LAN or WAN speeds.
-2. **The bottleneck is the engine, not the transport.** The engine's 1.08 Gbit/s is about 30%
-   of raw Iroh throughput, because blocks are fetched one request at a time (one round trip
-   per 1 MiB block). Pipelining around 8 block requests is the obvious next optimisation and is
-   transport-independent.
+2. **The engine, not the transport, sets end-to-end speed.** Originally the engine reached
+   about 1.1 Gbit/s, around 30% of raw Iroh. Profiling a 256 MiB transfer after adding
+   concurrent block requests (8 in flight, spread across peers) showed where the time goes:
+   the network transfer itself takes 0.75–0.80 s (about 2.7 Gbit/s), the final whole-file hash
+   0.10 s, and fsync plus rename 0.26–0.28 s. A further 0.4 s was spent checking a freshly
+   created, all-zero staging file block by block; that check now runs only when resuming. The
+   result is 2.0–2.3 Gbit/s end to end. What remains is durability and verification cost that
+   the spec requires ([S-CT-3], [S-CT-5]), not transport overhead. Encoding block data as
+   bytes instead of a `u8` sequence was also tried; it is wire-identical and made no
+   measurable difference.
 3. **Private mode is achievable with both.** With Iroh it depends on choosing
    `presets::Minimal` and `RelayMode::Disabled`, which `synth-transport-iroh` does. Iroh's
    `netdev` route probe uses UDP `connect()` and transmits nothing (verified: no data on
