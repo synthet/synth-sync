@@ -33,7 +33,9 @@ pub enum Message {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockResponse {
-    Data(Vec<u8>),
+    /// Encoded as bytes, not as a sequence of `u8`: same wire format in postcard, but one copy
+    /// instead of a per-byte serde call for every 1 MiB block.
+    Data(#[serde(with = "serde_bytes")] Vec<u8>),
     Unavailable,
     Denied,
 }
@@ -58,5 +60,33 @@ mod tests {
         };
         assert_eq!(decode(&encode(&m)).unwrap(), m);
         assert!(decode(&[0xff, 0xff, 0xff]).is_err());
+    }
+
+    /// The `serde_bytes` encoding of block data is byte-identical to the original
+    /// sequence-of-u8 encoding, so peers on either version interoperate.
+    #[test]
+    fn block_data_wire_format_unchanged() {
+        #[derive(Serialize)]
+        enum OldBlockResponse {
+            Data(Vec<u8>),
+        }
+        #[derive(Serialize)]
+        enum OldMessage {
+            _Hello,
+            _Index,
+            _BlockRequest,
+            BlockResponse(OldBlockResponse),
+        }
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
+        let old = postcard::to_stdvec(&OldMessage::BlockResponse(OldBlockResponse::Data(
+            data.clone(),
+        )))
+        .unwrap();
+        let new = encode(&Message::BlockResponse(BlockResponse::Data(data.clone())));
+        assert_eq!(old, new);
+        assert_eq!(
+            decode(&old).unwrap(),
+            Message::BlockResponse(BlockResponse::Data(data))
+        );
     }
 }
