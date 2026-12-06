@@ -24,6 +24,7 @@ mod win {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use synth_cli::config::{DEFAULT_HOME, home_dir, load};
+    use synth_cli::logfile::RotatingFile;
     use synth_cli::tray_state::{Level, Snapshot, tray_icon_rgba};
     use synth_cli::{instance, logon, run};
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -76,17 +77,11 @@ mod win {
         Icon::from_rgba(rgba, size, size).expect("family tray icon")
     }
 
-    /// Log to `<home>/synth-sync.log`, starting a new file (keeping one old one) past 10 MB.
+    /// Log to `<home>/synth-sync.log`, starting a new file (keeping one old one) whenever it
+    /// would grow past 10 MB, including while the tray runs.
     fn init_log(home: &Path) -> PathBuf {
         let path = home.join("synth-sync.log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
-            let _ = std::fs::rename(&path, home.join("synth-sync.log.1"));
-        }
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
+        if let Ok(f) = RotatingFile::open(&path, LOG_MAX) {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
