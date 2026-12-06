@@ -153,6 +153,8 @@ pub(crate) struct Inner {
     pull_notify: Notify,
     scan_notify: Notify,
     tasks: Mutex<JoinSet<()>>,
+    /// Staging-file writes on blocking threads; `shutdown` waits for them.
+    block_writes: pull::WriteGate,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
     /// When each share last received index entries ([S-TB-6] settle time).
     last_index: Mutex<HashMap<ShareId, std::time::Instant>>,
@@ -314,6 +316,7 @@ impl Node {
             pull_notify: Notify::new(),
             scan_notify: Notify::new(),
             tasks: Mutex::new(JoinSet::new()),
+            block_writes: pull::WriteGate::default(),
             watchers: Mutex::new(Vec::new()),
             last_index: Mutex::new(HashMap::new()),
             recent_deletes: Mutex::new(HashMap::new()),
@@ -442,5 +445,9 @@ impl Node {
         let mut tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap());
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+        // Aborted pulls can leave block writes running on blocking threads, and an aborted
+        // task that is mid-poll can still start one: wait for those and refuse new ones, so
+        // nothing writes to a share after shutdown returns.
+        self.0.block_writes.close().await;
     }
 }

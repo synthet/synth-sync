@@ -460,6 +460,57 @@ fn source_order(i: u32, sources: &[DeviceId]) -> impl Iterator<Item = DeviceId> 
     (0..sources.len()).map(move |k| sources[(i as usize + k) % n])
 }
 
+/// Tracks writes to staging files that run on blocking threads. Aborting the task that
+/// started such a write does not stop it, so code that must know no write is still running
+/// (a failed fetch, [`Node::shutdown`](crate::Node::shutdown)) waits for the gate to drain.
+#[derive(Clone, Default)]
+pub(crate) struct WriteGate {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    /// Set by `close`: the write side, held for good so no new write can start.
+    closed: Arc<tokio::sync::OnceCell<tokio::sync::OwnedRwLockWriteGuard<()>>>,
+}
+
+impl WriteGate {
+    /// Run `f` on a blocking thread, holding a lease on each gate until `f` returns.
+    pub(crate) async fn run<R: Send + 'static>(
+        gates: &[&WriteGate],
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R> {
+        let mut leases = Vec::with_capacity(gates.len());
+        for g in gates {
+            leases.push(g.lock.clone().read_owned().await);
+        }
+        Ok(tokio::task::spawn_blocking(move || {
+            let r = f();
+            drop(leases);
+            r
+        })
+        .await?)
+    }
+
+    /// Wait until every write started through this gate has finished.
+    pub(crate) async fn drained(&self) {
+        drop(self.lock.write().await);
+    }
+
+    /// Wait for the writes in flight, then refuse new ones for good: a later `run` never
+    /// starts its closure. A task that was aborted but is still mid-poll can reach `run`
+    /// after its owner stopped, so draining alone is not enough at shutdown.
+    pub(crate) async fn close(&self) {
+        self.closed
+            .get_or_init(|| self.lock.clone().write_owned())
+            .await;
+    }
+}
+
+/// Stop a fetch's block tasks and wait for the writes they started on blocking threads,
+/// which aborting does not cancel. Once this returns, nothing writes to the staging file.
+async fn abort_and_drain(tasks: &mut tokio::task::JoinSet<Result<()>>, gate: &WriteGate) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    gate.drained().await;
+}
+
 /// Fetch every missing block, up to [`FETCH_WINDOW`] at a time. Block `i` is asked of the
 /// sources starting at `i mod n`, so a file held by several peers downloads from all of them
 /// (multi-source transfer). Each block is verified against its hash before it is written
@@ -477,7 +528,10 @@ async fn fetch_blocks(
         .collect();
     let mut pending = missing.into_iter();
     let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+    // This fetch's block writes, so the error path can wait for them to finish.
+    let gate = WriteGate::default();
     let spawn_one = |tasks: &mut tokio::task::JoinSet<Result<()>>, i: u32| {
+        let gate = gate.clone();
         let (inner, share, hash, want) = (inner.clone(), *share, e.hash, e.blocks[i as usize]);
         let (sources, staged, path) = (sources.to_vec(), staged.to_path_buf(), e.path.clone());
         tasks.spawn(async move {
@@ -488,8 +542,10 @@ async fn fetch_blocks(
                 match crate::net::request_block(&conn, share, hash, i).await {
                     Ok(BlockResponse::Data(d)) if blake3::hash(&d).as_bytes() == &want => {
                         let st = staged.clone();
-                        tokio::task::spawn_blocking(move || synth_fs::write_block(&st, i, &d))
-                            .await??;
+                        WriteGate::run(&[&gate, &inner.block_writes], move || {
+                            synth_fs::write_block(&st, i, &d)
+                        })
+                        .await??;
                         Stats::inc(&inner.stats.blocks_fetched);
                         return Ok(());
                     }
@@ -512,7 +568,7 @@ async fn fetch_blocks(
     }
     while let Some(res) = tasks.join_next().await {
         if let Err(err) = res.map_err(anyhow::Error::from).and_then(|r| r) {
-            tasks.abort_all();
+            abort_and_drain(&mut tasks, &gate).await;
             return Err(err);
         }
         if let Some(i) = pending.next() {
@@ -543,7 +599,7 @@ async fn fetch(
         local_sources.push(synth_fs::safe_target(&root, &x.path)?);
     }
     let (staged2, blocks, size) = (staged.clone(), e.blocks.clone(), e.size);
-    let (have, reused) = tokio::task::spawn_blocking(move || -> Result<(Vec<bool>, u64)> {
+    let prepare = move || -> Result<(Vec<bool>, u64)> {
         // A partial download from an interrupted transfer is resumed from its verified
         // blocks ([S-CT-4]); a staging file created just now has nothing worth checking.
         let resuming = staged2.exists();
@@ -575,8 +631,8 @@ async fn fetch(
             }
         }
         Ok((have, reused))
-    })
-    .await??;
+    };
+    let (have, reused) = WriteGate::run(&[&inner.block_writes], prepare).await??;
     for _ in 0..reused {
         Stats::inc(&inner.stats.blocks_reused);
     }
@@ -600,6 +656,114 @@ async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hazard this gate exists for: aborting a task does not stop the blocking write it
+    /// started. `drained` must still wait for that write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drained_waits_for_a_write_whose_task_was_aborted() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate = WriteGate::default();
+        let done = Arc::new(AtomicBool::new(false));
+        let (g, d) = (gate.clone(), done.clone());
+        let task = tokio::spawn(async move {
+            WriteGate::run(&[&g], move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                d.store(true, Ordering::SeqCst);
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        task.abort();
+        let _ = task.await;
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the aborted task returned only after the write"
+        );
+        gate.drained().await;
+        assert!(
+            done.load(Ordering::SeqCst),
+            "drained returned while the write ran"
+        );
+    }
+
+    /// A slow write started through `gates`; the flag turns true when it has finished.
+    fn slow_write(
+        gates: Vec<WriteGate>,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = done.clone();
+        let task = tokio::spawn(async move {
+            let refs: Vec<&WriteGate> = gates.iter().collect();
+            WriteGate::run(&refs, move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                d.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+        });
+        (task, done)
+    }
+
+    fn is_set(flag: &std::sync::atomic::AtomicBool) -> bool {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_fetch_waits_for_the_writes_its_tasks_started() {
+        let gate = WriteGate::default();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+        let (g, d) = (gate.clone(), done.clone());
+        tasks.spawn(async move {
+            WriteGate::run(&[&g], move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                d.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        abort_and_drain(&mut tasks, &gate).await;
+        assert!(is_set(&done), "returned while a block write still ran");
+    }
+
+    /// AC-1 for [`Node::shutdown`](crate::Node::shutdown): it waits for a block write in
+    /// flight, and no write starts after it returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_block_writes_and_refuses_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = DeviceId([7; 32]);
+        let cfg = crate::NodeConfig {
+            name: "gate".into(),
+            db_path: dir.path().join("index.db"),
+            shares: vec![],
+            peers: vec![],
+            scan_interval: std::time::Duration::from_secs(3600),
+            dial_interval: std::time::Duration::from_secs(3600),
+            dial_backoff_max: std::time::Duration::from_secs(3600),
+            pull_interval: std::time::Duration::from_secs(3600),
+            watch: false,
+        };
+        let net = synth_transport::memory::MemoryNetwork::new();
+        let node = crate::Node::start(cfg, Arc::new(net.endpoint(me)))
+            .await
+            .unwrap();
+        let (_task, done) = slow_write(vec![node.0.block_writes.clone()]);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        node.shutdown().await;
+        assert!(
+            is_set(&done),
+            "shutdown returned while a block write still ran"
+        );
+
+        let (late, late_done) = slow_write(vec![node.0.block_writes.clone()]);
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(!is_set(&late_done), "a block write started after shutdown");
+        late.abort();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), node.shutdown());
+        assert!(second.await.is_ok(), "a second shutdown hung");
+    }
 
     #[test]
     fn source_order_rotates_and_covers_all_peers() {
