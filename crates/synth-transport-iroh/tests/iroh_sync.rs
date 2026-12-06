@@ -136,6 +136,73 @@ async fn dial_peer_by_host_name() {
     b.shutdown().await;
 }
 
+/// Plan AC-8 / cutover-gaps AC-4: A knows B at two addresses, one of which never answers. A must
+/// still connect over Iroh and sync, whichever address comes first. The dead address is a UDP
+/// socket the test binds and never reads, so packets to it vanish silently (a closed port could
+/// draw ICMP resets on Windows and fail fast, which would prove less).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dials_alternate_addresses() {
+    // The engine's handshake timeout (synth-engine net.rs); the connect must not need to wait it out.
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+    for dead_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = IrohOptions {
+            bind: vec!["127.0.0.1:0".parse().unwrap()],
+            relays: vec![],
+        };
+        let ta = Arc::new(
+            IrohTransport::bind(generate_secret(), opts.clone())
+                .await
+                .unwrap(),
+        );
+        let tb = Arc::new(IrohTransport::bind(generate_secret(), opts).await.unwrap());
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        let live_addr = tb.local_addrs()[0];
+        let addrs = if dead_first {
+            vec![dead_addr, live_addr]
+        } else {
+            vec![live_addr, dead_addr]
+        };
+        // B has no address for A, so only A's dial can create the connection.
+        let addr_b = PeerAddr {
+            id: tb.local_id(),
+            addrs,
+            hosts: vec![],
+        };
+        let addr_a = PeerAddr {
+            id: ta.local_id(),
+            addrs: vec![],
+            hosts: vec![],
+        };
+        let started = std::time::Instant::now();
+        let a = Node::start(cfg(dir.path(), "a", addr_b), ta).await.unwrap();
+        let b = Node::start(cfg(dir.path(), "b", addr_a), tb).await.unwrap();
+        wait("A connects to B", || a.connected_peers().len() == 1).await;
+        let took = started.elapsed();
+        assert!(
+            took < HANDSHAKE_TIMEOUT,
+            "dead_first={dead_first}: connecting took {took:?}"
+        );
+        let path = a.connected_peers()[0].1.clone();
+        assert!(
+            path.starts_with("direct") && path.contains(&live_addr.port().to_string()),
+            "dead_first={dead_first}: path {path}"
+        );
+        std::fs::write(dir.path().join("a/share/alt.txt"), b"second address").unwrap();
+        a.scan_now().await.unwrap();
+        let rb = dir.path().join("b/share/alt.txt");
+        wait("B receives over the reachable address", || {
+            std::fs::read(&rb).ok().as_deref() == Some(&b"second address"[..])
+        })
+        .await;
+        println!("dead_first={dead_first}: connected in {took:?} via {path}");
+        a.shutdown().await;
+        b.shutdown().await;
+        drop(dead);
+    }
+}
+
 /// Engine throughput over Iroh loopback (run: cargo test --release -p synth-transport-iroh
 /// --test iroh_sync -- --ignored --nocapture). Includes scan/hash on A, block fetch, per-block
 /// verification, final whole-file hash and atomic install on B.
