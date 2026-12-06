@@ -29,6 +29,7 @@ fn cfg(dir: &Path, name: &str, peer: PeerAddr) -> NodeConfig {
         peers: vec![peer],
         scan_interval: Duration::from_millis(300),
         dial_interval: Duration::from_millis(200),
+        dial_backoff_max: Duration::from_secs(1),
         pull_interval: Duration::from_millis(200),
         watch: false,
     }

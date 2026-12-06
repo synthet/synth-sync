@@ -3,14 +3,19 @@ use crate::{ConnHandle, Inner, Stats};
 use anyhow::{Result, bail};
 use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use synth_core::protocol::{BlockResponse, INDEX_BATCH, Message, PROTOCOL_VERSION};
 use synth_core::{DeviceId, ShareId};
-use synth_transport::{Connection, RecvHalf, SendHalf, read_msg, write_msg};
+use synth_transport::{Connection, PeerAddr, RecvHalf, SendHalf, read_msg, write_msg};
 use tokio::io::AsyncWriteExt;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the wall clock is compared with the time slept ([S-IX-6]).
+const WAKE_TICK: Duration = Duration::from_secs(1);
+/// A tick that took this much longer on the wall clock than it slept means the PC was
+/// suspended or the clock was set ([S-IX-6]).
+const WAKE_SLACK: Duration = Duration::from_secs(5);
 
 pub(crate) async fn accept_loop(inner: Arc<Inner>) {
     while let Some(conn) = inner.transport.accept().await {
@@ -19,26 +24,97 @@ pub(crate) async fn accept_loop(inner: Arc<Inner>) {
     }
 }
 
-pub(crate) async fn dial_loop(inner: Arc<Inner>) {
+/// The wait before the next dial after a failed one ([S-IX-5]): double the last wait, kept
+/// between `base` (the dial interval) and `cap`.
+pub(crate) fn next_delay(cur: Duration, base: Duration, cap: Duration) -> Duration {
+    cur.saturating_mul(2).min(cap.max(base)).max(base)
+}
+
+/// Whether a tick that slept `tick` but took `wall` on the wall clock shows a resume from
+/// sleep or a clock change ([S-IX-6]). `None` means the wall clock went backwards.
+pub(crate) fn clock_jumped(tick: Duration, wall: Option<Duration>) -> bool {
+    wall.is_none_or(|w| w > tick + WAKE_SLACK)
+}
+
+/// Watch the wall clock and redial every peer after a jump ([S-IX-6]). Compares wall time
+/// with the time slept rather than with `Instant`, which counts suspended time on some
+/// systems and not on others.
+pub(crate) async fn wake_watch(inner: Arc<Inner>) {
     loop {
-        for peer in inner.cfg.peers.clone() {
-            if inner.shares_with(&peer.id).is_empty() || inner.conn_to(&peer.id).is_some() {
-                continue;
-            }
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, inner.transport.connect(&peer)).await {
-                Ok(Ok(conn)) => {
-                    if conn.remote_id() != peer.id {
-                        tracing::warn!("dialed {} but authenticated {}", peer.id, conn.remote_id());
-                        conn.close();
-                        continue;
-                    }
-                    handle_conn(&inner, conn, inner.me);
-                }
-                Ok(Err(e)) => tracing::debug!(peer = %peer.id, "dial failed: {e:#}"),
-                Err(_) => tracing::debug!(peer = %peer.id, "dial timed out"),
-            }
+        let before = SystemTime::now();
+        tokio::time::sleep(WAKE_TICK).await;
+        if clock_jumped(WAKE_TICK, SystemTime::now().duration_since(before).ok()) {
+            tracing::info!("wall clock jumped (resumed from sleep?); dialing peers now");
+            inner.redial();
         }
-        tokio::time::sleep(inner.cfg.dial_interval).await;
+    }
+}
+
+/// Keep one peer connected for the life of the node ([S-IX-5]). Each peer has its own task,
+/// so a dial that hangs never delays the others. After a failed dial the wait doubles up to
+/// `dial_backoff_max`. Any connection with the peer, inbound included, resets it, and so
+/// does [`Inner::redial`], which also abandons a dial in flight ([S-IX-6]).
+pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
+    let base = inner.cfg.dial_interval;
+    let cap = inner.cfg.dial_backoff_max.max(base);
+    let mut delay = base;
+    let mut redial = inner.redial.subscribe();
+    let mut seen = inner.conn_gen(&peer.id);
+    loop {
+        let conns = inner.conn_gen(&peer.id);
+        if conns != seen {
+            seen = conns;
+            delay = base;
+        }
+        let wait = if inner.shares_with(&peer.id).is_empty() || inner.conn_to(&peer.id).is_some() {
+            base
+        } else {
+            let attempt = tokio::select! {
+                ok = dial_once(&inner, &peer) => Some(ok),
+                _ = redial.changed() => None,
+            };
+            match attempt {
+                Some(true) => base,
+                Some(false) => {
+                    let w = delay;
+                    delay = next_delay(delay, base, cap);
+                    w
+                }
+                // Redial requested while dialing: drop this dial and start a fresh one.
+                None => {
+                    delay = base;
+                    continue;
+                }
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = redial.changed() => delay = base,
+        }
+    }
+}
+
+/// One dial. True when it produced a connection, even one that [S-IX-4] then closes in
+/// favour of another connection with the same peer.
+async fn dial_once(inner: &Arc<Inner>, peer: &PeerAddr) -> bool {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, inner.transport.connect(peer)).await {
+        Ok(Ok(conn)) => {
+            if conn.remote_id() != peer.id {
+                tracing::warn!("dialed {} but authenticated {}", peer.id, conn.remote_id());
+                conn.close();
+                return false;
+            }
+            handle_conn(inner, conn, inner.me);
+            true
+        }
+        Ok(Err(e)) => {
+            tracing::debug!(peer = %peer.id, "dial failed: {e:#}");
+            false
+        }
+        Err(_) => {
+            tracing::debug!(peer = %peer.id, "dial timed out");
+            false
+        }
     }
 }
 
@@ -51,6 +127,8 @@ fn handle_conn(inner: &Arc<Inner>, conn: Arc<dyn Connection>, dialer: DeviceId) 
         conn.close();
         return;
     }
+    // [S-IX-5]: any connection with the peer resets its dial backoff.
+    inner.note_connected(&peer);
     let serial = inner.conn_serial.fetch_add(1, AtomicOrdering::Relaxed);
     {
         let mut conns = inner.conns.lock().unwrap();
@@ -327,4 +405,37 @@ pub(crate) async fn request_block(
         }
     };
     tokio::time::timeout(BLOCK_TIMEOUT, fut).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // [S-IX-5]
+    #[test]
+    fn backoff_doubles_up_to_the_cap() {
+        let (base, cap) = (Duration::from_millis(50), Duration::from_millis(300));
+        let mut d = base;
+        let mut seen = vec![];
+        for _ in 0..5 {
+            seen.push(d.as_millis());
+            d = next_delay(d, base, cap);
+        }
+        assert_eq!(seen, [50, 100, 200, 300, 300]);
+        // A cap below the dial interval never makes dials faster than the interval.
+        assert_eq!(next_delay(base, base, Duration::from_millis(10)), base);
+    }
+
+    // [S-IX-6]
+    #[test]
+    fn clock_jump_is_a_wall_time_well_past_the_tick() {
+        let tick = Duration::from_secs(1);
+        assert!(!clock_jumped(tick, Some(Duration::from_millis(1_050))));
+        assert!(!clock_jumped(tick, Some(tick + WAKE_SLACK)));
+        assert!(clock_jumped(tick, Some(Duration::from_secs(3_600))));
+        assert!(
+            clock_jumped(tick, None),
+            "a clock that went backwards counts as a jump"
+        );
+    }
 }
