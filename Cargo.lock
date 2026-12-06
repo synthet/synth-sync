@@ -3823,6 +3823,7 @@ dependencies = [
  "proptest",
  "rand 0.9.5",
  "serde",
+ "serde_bytes",
  "thiserror 2.0.21",
  "unicode-normalization",
 ]

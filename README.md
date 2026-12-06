@@ -17,7 +17,8 @@ configure. There is no discovery service, no relays (unless you add your own) an
   `name.sync-conflict-<time>-<device>.ext`.
 - Tombstones, so a device that was offline cannot resurrect deleted files.
 - Block-level transfer (1 MiB BLAKE3 blocks). Unchanged blocks and renamed files come from
-  local data, and interrupted downloads resume.
+  local data, and interrupted downloads resume. Up to 8 blocks are requested at once, spread
+  across every connected peer that has the file.
 - Atomic installation (stage → verify → fsync → rename). Original modification times are kept.
 - Read-write and read-only members. Read-only is enforced by the receiving devices.
   Receive-only devices keep their local edits as conflict copies.
@@ -137,7 +138,8 @@ internet and fails if any non-loopback destination is contacted.
 - Static membership in local config; the signed membership log (spec 7.1) is not implemented.
 - Full index resend on every connect; no persisted per-peer acknowledgements.
 - Tombstones are never garbage-collected.
-- Blocks are fetched one request at a time (about 1.1 Gbit/s on loopback; see scorecard).
+- About 2.0–2.3 Gbit/s end to end on loopback for one large file (see scorecard). The rest of the
+  time goes to the final whole-file hash and fsync, which are kept on purpose.
 - No filesystem watcher yet (periodic scan only, 10 s by default), no local API.
 - The symlink-safety check is check-then-use (spec [S-PA-2] lists the `openat2` follow-up).
 
