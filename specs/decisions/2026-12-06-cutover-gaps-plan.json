@@ -1,0 +1,131 @@
+{
+  "date": "2026-12-06",
+  "question": "How should the drafted cutover-gap ticket plan (specs/cutover-gaps) be imported into agent-flow: content, P2.4 backlog ticket, agent-ok labels, the backoff vs fast-reconnect trade-off, and tray log rotation?",
+  "decisions": {
+    "d1_import": {
+      "options": {
+        "as_drafted": "Import T-1..T-4 as drafted",
+        "with_reviewer_changes": "Revise with reviewer changes, then import",
+        "defer": "Do not import"
+      },
+      "choice": "with_reviewer_changes",
+      "probabilities": {
+        "as_drafted": 0.01,
+        "with_reviewer_changes": 0.99,
+        "defer": 0
+      }
+    },
+    "d2_p24_ticket": {
+      "options": {
+        "yes": "Backlog ticket marked needs-owner-decision",
+        "no": "No ticket",
+        "defer": "Leave to owner"
+      },
+      "choice": "yes",
+      "probabilities_first": {
+        "yes": 0.68,
+        "no": 0.08,
+        "defer": 0.24
+      },
+      "confidence_first": 0.52,
+      "probabilities_reask": {
+        "yes": 0.55,
+        "no": 0.2,
+        "defer": 0.25
+      },
+      "confidence_reask": 0.33,
+      "outcome": "Jev confidence stayed below 0.5 after one re-ask; handed back. Owner chose \"yes\" on 2026-12-06: backlog ticket af-8723w (needs-owner)."
+    },
+    "d3_labels": {
+      "options": {
+        "t1_t2_t3": "agent-ok on T-1, T-2, T-3",
+        "t2_t3_only": "agent-ok on T-2, T-3",
+        "none": "No labels",
+        "defer": "Leave to owner"
+      },
+      "choice": "t1_t2_t3",
+      "probabilities": {
+        "t1_t2_t3": 0.76,
+        "t2_t3_only": 0.21,
+        "none": 0.02,
+        "defer": 0.01
+      }
+    },
+    "d4_backoff": {
+      "options": {
+        "cap10_with_wake_reset": "Configurable cap default 10 s, reset on any connection incl. inbound, reset all on wake / address change, inside T-1",
+        "cap30_separate_redial_ticket": "30 s cap, fast re-dial as separate ticket",
+        "owner_decides": "Owner decides first"
+      },
+      "choice": "cap10_with_wake_reset",
+      "probabilities": {
+        "cap10_with_wake_reset": 0.95,
+        "cap30_separate_redial_ticket": 0.01,
+        "owner_decides": 0.04
+      }
+    },
+    "d5_log_rotation": {
+      "options": {
+        "file_ticket": "Separate ready ticket for size-based rotation while running",
+        "fold_into_t4_docs": "Document the limit only",
+        "none": "Nothing now"
+      },
+      "choice": "file_ticket",
+      "probabilities": {
+        "file_ticket": 0.94,
+        "fold_into_t4_docs": 0.03,
+        "none": 0.03
+      }
+    }
+  },
+  "research": {
+    "models": [
+      "claude-fable-5-2 (independent plan approver, read-only)",
+      "claude-opus-5-5 (independent code-path researcher, read-only)"
+    ],
+    "evidence_ref": "origin/main@338e1a6",
+    "recommendation": "Both: import with changes. Fable: D2 yes, D3 T-1..T-3, cap 10 s + reset on wake/address change. Opus: T-1 needs per-peer tasks and a hang seam; T-2 feasible, iroh multi-address behaviour unverified (~70% passes without change).",
+    "evidence": [
+      "dial_loop sequential with 10 s handshake timeout and fixed 2 s interval (net.rs:12,22-43; run.rs:48)",
+      "memory transport fails a blocked dial immediately (memory.rs:131-134)",
+      "IrohTransport::connect adds all resolved addrs to one EndpointAddr (synth-transport-iroh/src/lib.rs:145-148)",
+      "tray log rotated only at start (bin/synth-sync-tray.rs:80-84)",
+      "no dials_alternate_addresses test; no manifest tool; README lacks firewall / overlay text"
+    ],
+    "spot_checked": [
+      "memory.rs:131-134",
+      "synth-transport-iroh/src/lib.rs:145-148",
+      "synth-transport/src/lib.rs:116 (192.0.2.1:9)",
+      "scan.rs debounce 300 ms"
+    ]
+  },
+  "jev": {
+    "model": "jev-1.14.0",
+    "soundness_noul_first": 0.33,
+    "soundness_noul_reask": 0.92,
+    "reask_reason": "first soundness Noul 0.33 contradicted high-confidence picks; re-asked once stating the action scope and that the one unknown (iroh multi-address) is covered inside T-2"
+  },
+  "approved_by": "owner, delegated to Jev via /decide-with-agents (jev-1.14.0 d1 with_reviewer_changes p=0.99, d3 t1_t2_t3 p=0.76, d4 cap10_with_wake_reset p=0.95, d5 file_ticket p=0.94; soundness 0.92)",
+  "owner_only_not_done": [
+    "plan §9 Q1-Q3 (reachability, scope, retention)",
+    "merging the tracker PR",
+    "updating the other PCs' checkouts"
+  ],
+  "implemented": "epic af-o47xd with T-1=af-ehcfs, T-2=af-rkveo, T-3=af-j7qgz, T-4=af-9fi9v, T-5=af-rcgvp, T-6=af-8ukam; agent-ok on T-1..T-3; reviewer notes on T-1..T-3",
+  "post_pick_feasibility": {
+    "check": "Can the engine observe a local address change for AC-3 (reset on wake or address change)?",
+    "finding": "No: Transport::local_addrs returns bound sockets (synth-transport/src/lib.rs:66; iroh bound_sockets, synth-transport-iroh/src/lib.rs:159-160), which do not change with interfaces. A wall-clock jump can be detected inside net.rs.",
+    "action": "AC-3 narrowed to the wall-clock jump; the address-change reset split into T-6 (af-8ukam, AC-9, depends on T-1, no agent-ok). Re-import does not update existing tickets, so a note on af-ehcfs supersedes the stored AC-3 text."
+  },
+  "follow_up_refinements": [
+    "A pattern file was added to every ticket body.",
+    "T-1 (af-ehcfs) is blocked until PR #2 merges or closes, because both edit crates/synth-engine/tests/sync.rs. Both the plan reviewer and the other PC's agent raised this.",
+    "T-2 (af-rkveo) is bounded: fix only inside synth-transport-iroh/src/lib.rs, otherwise #[ignore] the test with a reason and file a follow-up.",
+    "Exit code 3 for manifest --fail-on-conflicts: clap_builder USAGE_CODE = 2 (clap_builder 4.5.48-4.6.7 src/util/mod.rs), checked locally."
+  ],
+  "owner_decisions": {
+    "p24_ticket": "yes: af-8723w created as backlog under the epic",
+    "tracker_landing": "new branch off main and a PR the owner merges",
+    "work_split": "confirmed: the other PC takes T-2 and T-3; this PC takes T-1 after PR #2, then T-5. T-4 goes to whoever is free. Claims still go through the tracker."
+  }
+}
