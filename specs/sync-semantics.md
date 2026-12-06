@@ -167,7 +167,10 @@ authorized `ReadWrite` member.
   BLAKE3 hash per fixed 1 MiB block (the final block may be shorter).
 - **[S-CT-2]** A receiver fetches blocks by `(share, content_hash, block_index)`. A peer serves a
   block only if its current on-disk file for that entry still has that content hash; otherwise
-  it answers `Unavailable` and the receiver tries another peer or retries later.
+  it answers `Unavailable` and the receiver tries another peer or retries later. A receiver
+  MAY request several blocks concurrently from several peers (the spike keeps 8 in flight and
+  starts block `i` at peer `i mod n`), because every block is verified independently
+  ([S-CT-3]).
 - **[S-CT-3]** Every received block is verified against its block hash before being written. The
   assembled file is verified against the content hash before installation.
 - **[S-CT-4]** Blocks already present locally (same index and hash in the existing local
