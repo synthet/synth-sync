@@ -78,6 +78,19 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Print a manifest of a folder, to compare copies across devices: one line per regular file,
+    /// `path<TAB>size<TAB>blake3`, sorted by the path's UTF-8 bytes, with LF line endings. Skips
+    /// `.synth` and the built-in ignore patterns, plus the share's own with `--share`. Conflict
+    /// copies (`*.sync-conflict-*`) are listed, and summarised on stderr.
+    Manifest {
+        dir: PathBuf,
+        /// Also apply this share's ignore patterns, from this device's config.
+        #[arg(long)]
+        share: Option<String>,
+        /// Exit with code 3 when the folder holds conflict copies.
+        #[arg(long)]
+        fail_on_conflicts: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -380,6 +393,16 @@ async fn main() -> Result<()> {
         }
         Cmd::Daemon { status_every } => daemon(&home, status_every).await?,
         Cmd::Status { json } => status(&home, json)?,
+        Cmd::Manifest {
+            dir,
+            share,
+            fail_on_conflicts,
+        } => {
+            let conflicts = manifest(&home, &dir, share.as_deref())?;
+            if fail_on_conflicts && conflicts > 0 {
+                std::process::exit(EXIT_CONFLICTS);
+            }
+        }
     }
     Ok(())
 }
@@ -454,4 +477,100 @@ fn status(home: &Path, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Exit code of `manifest --fail-on-conflicts` when conflict copies exist. Clap already uses 2
+/// for usage errors.
+const EXIT_CONFLICTS: i32 = 3;
+
+/// Writes the manifest of `dir` to stdout and returns the number of conflict copies in it.
+fn manifest(home: &Path, dir: &Path, share: Option<&str>) -> Result<usize> {
+    use std::io::Write;
+    let patterns = match share {
+        Some(id) => {
+            let id: ShareId = id.parse()?;
+            load(home)?
+                .shares
+                .into_iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown share {id}"))?
+                .ignore
+        }
+        None => vec![],
+    };
+    let ignore = synth_core::IgnoreSet::with_defaults(patterns.iter().map(String::as_str))
+        .map_err(anyhow::Error::msg)?;
+    let (items, skipped) = synth_fs::walk(dir, &ignore)?;
+    let mut files: Vec<_> = items
+        .into_iter()
+        .filter(|i| matches!(i.kind, synth_core::EntryKind::File))
+        .collect();
+    files.sort_by(|a, b| a.path.as_str().as_bytes().cmp(b.path.as_str().as_bytes()));
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let (mut conflicts, mut unreadable) = (Vec::new(), Vec::new());
+    for f in &files {
+        let hashed = synth_fs::safe_target(dir, &f.path).and_then(|p| synth_fs::hash_file(&p));
+        let (size, hash, _) = match hashed {
+            Ok(h) => h,
+            Err(e) => {
+                unreadable.push(format!("{}: {e:#}", f.path));
+                continue;
+            }
+        };
+        writeln!(
+            out,
+            "{}\t{size}\t{}",
+            manifest_escape(f.path.as_str()),
+            hex::encode(hash)
+        )?;
+        if f.path.file_name().contains(".sync-conflict-") {
+            conflicts.push(f.path.to_string());
+        }
+    }
+    out.flush()?;
+    drop(out);
+    for s in &skipped {
+        eprintln!("skipped {}: {}", s.path.display(), s.reason);
+    }
+    for u in &unreadable {
+        eprintln!("not listed, unreadable: {u}");
+    }
+    if !conflicts.is_empty() {
+        let n = conflicts.len();
+        eprintln!("{n} conflict cop{}:", if n == 1 { "y" } else { "ies" });
+        for c in &conflicts {
+            eprintln!("  {c}");
+        }
+    }
+    Ok(conflicts.len())
+}
+
+/// Keep one file per line: escape the characters that would break the `path<TAB>...` format.
+/// Windows names never contain them; Linux names can.
+fn manifest_escape(p: &str) -> std::borrow::Cow<'_, str> {
+    if !p.contains(['\\', '\t', '\n', '\r']) {
+        return p.into();
+    }
+    let mut s = String::with_capacity(p.len() + 4);
+    for c in p.chars() {
+        match c {
+            '\\' => s.push_str("\\\\"),
+            '\t' => s.push_str("\\t"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            c => s.push(c),
+        }
+    }
+    s.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::manifest_escape;
+
+    #[test]
+    fn manifest_escape_keeps_one_line_per_file() {
+        assert_eq!(manifest_escape("a/b c/\u{e9}.txt"), "a/b c/\u{e9}.txt");
+        assert_eq!(manifest_escape("a\tb\nc\rd\\e"), "a\\tb\\nc\\rd\\\\e");
+    }
 }
