@@ -66,6 +66,10 @@ pub fn default_keep_versions_days() -> u32 {
     30
 }
 
+pub fn default_dial_backoff_max() -> Duration {
+    Duration::from_secs(10)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub name: String,
@@ -76,6 +80,10 @@ pub struct NodeConfig {
     pub scan_interval: Duration,
     #[serde(with = "secs")]
     pub dial_interval: Duration,
+    /// Longest wait between dials to a peer that keeps failing. Waits double from
+    /// `dial_interval` up to this ([S-IX-5]).
+    #[serde(default = "default_dial_backoff_max", with = "secs")]
+    pub dial_backoff_max: Duration,
     #[serde(with = "secs")]
     pub pull_interval: Duration,
     /// Watch share folders for changes and scan soon after one, instead of waiting for
@@ -136,6 +144,11 @@ pub(crate) struct Inner {
     shares: HashMap<ShareId, ShareRt>,
     conns: Mutex<HashMap<DeviceId, ConnHandle>>,
     conn_serial: AtomicU64,
+    /// How many connections each peer has had, so a dial task sees one that came and went
+    /// while it waited ([S-IX-5]).
+    conn_gen: Mutex<HashMap<DeviceId, u64>>,
+    /// Bumped to make every dial task drop its backoff and dial now ([S-IX-6]).
+    redial: watch::Sender<u64>,
     seq_tx: watch::Sender<i64>,
     pull_notify: Notify,
     scan_notify: Notify,
@@ -191,6 +204,23 @@ impl Inner {
 
     fn conn_to(&self, peer: &DeviceId) -> Option<Arc<dyn Connection>> {
         self.conns.lock().unwrap().get(peer).map(|h| h.conn.clone())
+    }
+
+    fn conn_gen(&self, peer: &DeviceId) -> u64 {
+        self.conn_gen
+            .lock()
+            .unwrap()
+            .get(peer)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn note_connected(&self, peer: &DeviceId) {
+        *self.conn_gen.lock().unwrap().entry(*peer).or_default() += 1;
+    }
+
+    fn redial(&self) {
+        self.redial.send_modify(|g| *g = g.wrapping_add(1));
     }
 }
 
@@ -278,6 +308,8 @@ impl Node {
             shares,
             conns: Mutex::new(HashMap::new()),
             conn_serial: AtomicU64::new(0),
+            conn_gen: Mutex::new(HashMap::new()),
+            redial: watch::channel(0).0,
             seq_tx: watch::channel(seq).0,
             pull_notify: Notify::new(),
             scan_notify: Notify::new(),
@@ -296,7 +328,11 @@ impl Node {
             }
         }
         inner.spawn(net::accept_loop(inner.clone()));
-        inner.spawn(net::dial_loop(inner.clone()));
+        // [S-IX-5]: one dial task per peer, spawned here so `shutdown` aborts them.
+        for peer in inner.cfg.peers.clone() {
+            inner.spawn(net::dial_peer(inner.clone(), peer));
+        }
+        inner.spawn(net::wake_watch(inner.clone()));
         if inner.cfg.watch {
             *inner.watchers.lock().unwrap() = fswatch::start(&inner);
         }
@@ -368,6 +404,12 @@ impl Node {
 
     pub fn blocked(&self, share: &ShareId) -> Result<Vec<(String, String)>> {
         self.0.store().blocked(share)
+    }
+
+    /// Drop every peer's dial backoff and dial unconnected peers now, for example after the PC
+    /// resumed from sleep or its network changed ([S-IX-6]).
+    pub fn redial_now(&self) {
+        self.0.redial();
     }
 
     pub fn connected_peers(&self) -> Vec<(DeviceId, String)> {

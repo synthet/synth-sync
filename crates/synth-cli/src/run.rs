@@ -46,6 +46,7 @@ pub async fn start(home: &Path) -> Result<Running> {
         peers: c.peers.clone(),
         scan_interval: Duration::from_secs_f64(c.scan_interval_secs),
         dial_interval: Duration::from_secs(2),
+        dial_backoff_max: synth_engine::default_dial_backoff_max(),
         pull_interval: Duration::from_secs(2),
         watch: true,
     };

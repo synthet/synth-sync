@@ -6,11 +6,25 @@ use tokio::sync::{mpsc, watch};
 
 type StreamPair = (SendHalf, RecvHalf);
 
+/// How dials from one device to another behave ([`MemoryNetwork::set_dial`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DialMode {
+    #[default]
+    Normal,
+    /// The dial fails at once, like a closed port.
+    Refuse,
+    /// The dial never completes, like an address that drops packets.
+    Hang,
+}
+
 #[derive(Default)]
 struct NetState {
     listeners: HashMap<DeviceId, mpsc::UnboundedSender<Arc<dyn Connection>>>,
     blocked: HashSet<(DeviceId, DeviceId)>,
     live: Vec<(DeviceId, DeviceId, Arc<watch::Sender<bool>>)>,
+    /// Per direction: (dialer, dialed).
+    dial_modes: HashMap<(DeviceId, DeviceId), DialMode>,
+    dial_attempts: HashMap<(DeviceId, DeviceId), usize>,
 }
 
 /// A simulated network. Clone handles share state.
@@ -52,6 +66,17 @@ impl MemoryNetwork {
                 }
             });
         }
+    }
+
+    /// How dials from `from` to `to` behave, independent of the other direction.
+    pub fn set_dial(&self, from: DeviceId, to: DeviceId, mode: DialMode) {
+        self.0.lock().unwrap().dial_modes.insert((from, to), mode);
+    }
+
+    /// How many times `from` has dialed `to`, whatever the outcome.
+    pub fn dial_attempts(&self, from: DeviceId, to: DeviceId) -> usize {
+        let st = self.0.lock().unwrap();
+        st.dial_attempts.get(&(from, to)).copied().unwrap_or(0)
     }
 
     /// Isolate a device from everyone (simulates going offline).
@@ -129,6 +154,18 @@ impl Transport for MemoryTransport {
         self.id
     }
     async fn connect(&self, peer: &PeerAddr) -> Result<Arc<dyn Connection>> {
+        let hang = {
+            let mut st = self.net.0.lock().unwrap();
+            *st.dial_attempts.entry((self.id, peer.id)).or_default() += 1;
+            match st.dial_modes.get(&(self.id, peer.id)).copied() {
+                Some(DialMode::Refuse) => bail!("refused"),
+                Some(DialMode::Hang) => true,
+                _ => false,
+            }
+        };
+        if hang {
+            std::future::pending::<()>().await;
+        }
         let mut st = self.net.0.lock().unwrap();
         if st.blocked.contains(&key(self.id, peer.id)) {
             bail!("unreachable");

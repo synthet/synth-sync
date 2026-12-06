@@ -256,6 +256,14 @@ authorized `ReadWrite` member.
   propagate over multiple hops (A→B→C) without A and C connecting.
 - **[S-IX-4]** When two connections exist between the same pair of devices, both keep the one
   dialed by the device with the smaller DeviceId and close the other.
+- **[S-IX-5]** Each configured peer is dialed independently, so a dial that is slow or hangs
+  never delays dials to other peers. After a failed dial, the wait before the next one doubles,
+  starting at the dial interval and capped at `dial_backoff_max` (default 10 s). Any connection
+  with the peer, inbound or outbound, resets the wait to the dial interval.
+- **[S-IX-6]** When the wall clock jumps (the device resumed from sleep, or its clock was set),
+  or a redial is requested, every peer's wait resets, dials in progress are abandoned, and
+  unconnected peers are dialed at once. *(future)* a change of the device's network addresses
+  triggers the same reset.
 
 ## 10. Ignore patterns
 

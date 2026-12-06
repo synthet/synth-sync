@@ -6,7 +6,7 @@ use std::time::Duration;
 use synth_core::protocol::{self, Message, PROTOCOL_VERSION};
 use synth_core::{BLOCK_SIZE, DeviceId, EntryKind, FileEntry, RelPath, ShareId, VersionVector};
 use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig, Stats};
-use synth_transport::memory::MemoryNetwork;
+use synth_transport::memory::{DialMode, MemoryNetwork};
 use synth_transport::{PeerAddr, Transport, read_msg, write_msg, write_raw_frame};
 
 const SHARE: ShareId = ShareId([42; 16]);
@@ -92,13 +92,19 @@ impl Harness {
                 .collect(),
             scan_interval: Duration::from_secs(3600),
             dial_interval: Duration::from_millis(50),
+            dial_backoff_max: Duration::from_millis(400),
             pull_interval: Duration::from_millis(100),
             watch: false,
         }
     }
 
     async fn start(&self, s: Spec) -> Node {
-        let cfg = self.config(&s);
+        self.start_with(s, |_| {}).await
+    }
+
+    async fn start_with(&self, s: Spec, tweak: impl FnOnce(&mut NodeConfig)) -> Node {
+        let mut cfg = self.config(&s);
+        tweak(&mut cfg);
         let t = Arc::new(self.net.endpoint(dev(s.n)));
         Node::start(cfg, t).await.unwrap()
     }
@@ -1342,5 +1348,87 @@ async fn multi_source_download() {
         sa + sb,
         fetched,
         "every fetched block was served exactly once"
+    );
+}
+
+fn connected(node: &Node, n: u8) -> bool {
+    node.connected_peers().iter().any(|(d, _)| *d == dev(n))
+}
+
+// [S-IX-5]: a peer whose dial hangs does not delay dials to the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hung_peer_does_not_delay_other_peers() {
+    let h = Harness::new();
+    // 1 dials 2 first and that dial never completes. 3 cannot dial 1, so only 1's own dial
+    // can connect 1 and 3.
+    h.net.set_dial(dev(1), dev(2), DialMode::Hang);
+    h.net.set_dial(dev(3), dev(1), DialMode::Hang);
+    let _c = h.start(Spec::rw(3, &[1])).await;
+    let a = h.start(Spec::rw(1, &[2, 3])).await;
+    let t0 = std::time::Instant::now();
+    wait_until("1 connects to 3", 8, || connected(&a, 3)).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "took {:?}; the hung dial to 2 times out only after 10 s",
+        t0.elapsed()
+    );
+}
+
+// [S-IX-5]: failing dials back off up to the cap, and any connection with the peer (here an
+// inbound one) resets the wait to the dial interval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_dials_back_off_and_a_connection_resets_the_wait() {
+    let h = Harness::new();
+    h.net.set_dial(dev(1), dev(2), DialMode::Refuse);
+    h.net.set_dial(dev(2), dev(1), DialMode::Refuse);
+    let cap = |c: &mut NodeConfig| c.dial_backoff_max = Duration::from_secs(2);
+    let a = h.start_with(Spec::rw(1, &[2]), cap).await;
+    let _b = h.start_with(Spec::rw(2, &[1]), cap).await;
+    // Waits of 50, 100, 200 ... 1600 ms: about 7 dials in 3 s, against 60 at a fixed 50 ms.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let n = h.net.dial_attempts(dev(1), dev(2));
+    assert!((4..=12).contains(&n), "{n} dials from 1 to 2 in 3 s");
+
+    // 2 dials in. 1's own dials still fail, so only the inbound connection can reset 1's wait.
+    h.net.set_dial(dev(2), dev(1), DialMode::Normal);
+    wait_until("2 connects to 1", 6, || connected(&a, 2)).await;
+    // Give 1's dial task time to finish its current wait (at most the 2 s cap).
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+    // Drop the connection. With the wait reset to 50 ms, 1 redials several times within a
+    // second; without the reset it would wait the 2 s cap after its first failure.
+    h.net.set_dial(dev(2), dev(1), DialMode::Refuse);
+    let before = h.net.dial_attempts(dev(1), dev(2));
+    h.net.set_link(dev(1), dev(2), false);
+    h.net.set_link(dev(1), dev(2), true);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = h.net.dial_attempts(dev(1), dev(2)) - before;
+    assert!(
+        after >= 3,
+        "only {after} dials in the second after the connection dropped"
+    );
+}
+
+// [S-IX-6]: a redial request (what a resume from sleep triggers) skips the rest of the
+// backoff and dials at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redial_now_skips_the_remaining_backoff() {
+    let h = Harness::new();
+    h.net.set_dial(dev(1), dev(2), DialMode::Refuse);
+    // 2 cannot dial 1, so only 1's dial can connect them.
+    h.net.set_dial(dev(2), dev(1), DialMode::Hang);
+    let cap = |c: &mut NodeConfig| c.dial_backoff_max = Duration::from_secs(30);
+    let a = h.start_with(Spec::rw(1, &[2]), cap).await;
+    let _b = h.start_with(Spec::rw(2, &[1]), cap).await;
+    // Dials at about 0, 0.05, 0.15, 0.35, 0.75, 1.55 and 3.15 s; the next one is due at 6.35 s.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    h.net.set_dial(dev(1), dev(2), DialMode::Normal);
+    let t0 = std::time::Instant::now();
+    a.redial_now();
+    wait_until("1 connects to 2", 8, || connected(&a, 2)).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "took {:?}; without the reset the next dial is about 2.3 s away",
+        t0.elapsed()
     );
 }
