@@ -431,11 +431,7 @@ pub fn install_file(root: &Path, p: &RelPath, staged: &Path, mtime_ns: i64) -> R
         let f = fs::OpenOptions::new().write(true).open(staged)?;
         f.sync_all()?;
     }
-    let ft = filetime::FileTime::from_unix_time(
-        mtime_ns.div_euclid(1_000_000_000),
-        mtime_ns.rem_euclid(1_000_000_000) as u32,
-    );
-    filetime::set_file_mtime(staged, ft)?;
+    set_file_mtime(staged, mtime_ns)?;
     if let Ok(md) = fs::symlink_metadata(&target)
         && md.is_dir()
     {
@@ -450,12 +446,38 @@ pub fn install_file(root: &Path, p: &RelPath, staged: &Path, mtime_ns: i64) -> R
 
 pub fn set_mtime(root: &Path, p: &RelPath, mtime_ns: i64) -> Result<()> {
     let t = safe_target(root, p)?;
-    let ft = filetime::FileTime::from_unix_time(
-        mtime_ns.div_euclid(1_000_000_000),
-        mtime_ns.rem_euclid(1_000_000_000) as u32,
-    );
-    filetime::set_file_mtime(t, ft)?;
+    set_file_mtime(&t, mtime_ns)?;
     Ok(())
+}
+
+/// Set a file's modification time (nanoseconds since the Unix epoch), leaving its access time
+/// as it is. The file is opened only to write its attributes, so a read-only file works too.
+fn set_file_mtime(path: &Path, mtime_ns: i64) -> std::io::Result<()> {
+    let modified = if mtime_ns >= 0 {
+        UNIX_EPOCH + std::time::Duration::from_nanos(mtime_ns as u64)
+    } else {
+        UNIX_EPOCH - std::time::Duration::from_nanos(mtime_ns.unsigned_abs())
+    };
+    open_for_times(path)?.set_times(fs::FileTimes::new().set_modified(modified))
+}
+
+#[cfg(windows)]
+fn open_for_times(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Attribute access only: SetFileTime needs no more, and it is granted on read-only files.
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    // Required to open a directory handle; harmless for files.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// futimens checks ownership, not the descriptor's mode, so a read-only open is enough.
+#[cfg(not(windows))]
+fn open_for_times(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
 }
 
 pub fn create_dir(root: &Path, p: &RelPath) -> Result<()> {
@@ -621,6 +643,34 @@ mod tests {
         assert!(install_file(d.path(), &rp("evil/x"), &d.path().join("nope"), 0).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         assert!(safe_target(d.path(), &rp("fine/x")).is_ok());
+    }
+
+    #[test]
+    fn set_mtime_keeps_sub_second_precision() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("f.txt"), b"x").unwrap();
+        // A multiple of 100 ns, the finest step NTFS stores.
+        let t = 1_700_000_000_987_654_300;
+        set_mtime(d.path(), &rp("f.txt"), t).unwrap();
+        assert_eq!(stat(d.path(), &rp("f.txt")).unwrap().unwrap().mtime_ns, t);
+    }
+
+    /// A synced file can be read-only on disk; setting its time must not need write access to it.
+    #[test]
+    fn set_mtime_works_on_a_read_only_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ro.txt");
+        fs::write(&p, b"x").unwrap();
+        let mut perm = fs::metadata(&p).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&p, perm.clone()).unwrap();
+        let t = 1_650_000_000_000_000_000;
+        let res = set_mtime(d.path(), &rp("ro.txt"), t);
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(&p, perm).unwrap();
+        res.unwrap();
+        assert_eq!(stat(d.path(), &rp("ro.txt")).unwrap().unwrap().mtime_ns, t);
     }
 
     // [S-CT-5]
