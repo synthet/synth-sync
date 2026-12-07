@@ -530,12 +530,21 @@ async fn fetch_blocks(
     let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
     // This fetch's block writes, so the error path can wait for them to finish.
     let gate = WriteGate::default();
+    // Peers that timed out on a block of this file. A peer that stays connected but never
+    // answers would otherwise cost the full block timeout on every block that starts at it,
+    // and those blocks fill the window. After its first timeout it is asked last.
+    let slow: Arc<std::sync::Mutex<Vec<DeviceId>>> = Arc::default();
     let spawn_one = |tasks: &mut tokio::task::JoinSet<Result<()>>, i: u32| {
-        let gate = gate.clone();
+        let (gate, slow) = (gate.clone(), slow.clone());
         let (inner, share, hash, want) = (inner.clone(), *share, e.hash, e.blocks[i as usize]);
         let (sources, staged, path) = (sources.to_vec(), staged.to_path_buf(), e.path.clone());
         tasks.spawn(async move {
-            for p in source_order(i, &sources) {
+            let mut order: Vec<DeviceId> = source_order(i, &sources).collect();
+            {
+                let slow = slow.lock().unwrap();
+                order.sort_by_key(|p| slow.contains(p));
+            }
+            for p in order {
                 let Some(conn) = inner.conn_to(&p) else {
                     continue;
                 };
@@ -554,7 +563,13 @@ async fn fetch_blocks(
                         matches!(other, BlockResponse::Data(_))
                     ),
                     Err(err) => {
-                        tracing::debug!(peer = %p, block = i, "block request failed: {err:#}")
+                        tracing::debug!(peer = %p, block = i, "block request failed: {err:#}");
+                        if err.is::<tokio::time::error::Elapsed>() {
+                            let mut slow = slow.lock().unwrap();
+                            if !slow.contains(&p) {
+                                slow.push(p);
+                            }
+                        }
                     }
                 }
             }

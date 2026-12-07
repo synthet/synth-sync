@@ -1432,3 +1432,116 @@ async fn redial_now_skips_the_remaining_backoff() {
         t0.elapsed()
     );
 }
+
+/// Raw-protocol peer `5`: accept node `b`'s dial and announce `entries`. Block requests are
+/// answered `Unavailable` until `hang` is set; after that they are read and never answered,
+/// with the stream left open, like a peer that is connected but stuck.
+async fn hanging_block_server(
+    peer: synth_transport::memory::MemoryTransport,
+    entries: Vec<FileEntry>,
+    hang: Arc<std::sync::atomic::AtomicBool>,
+    asked: Arc<std::sync::atomic::AtomicU64>,
+) {
+    let conn = tokio::time::timeout(Duration::from_secs(5), peer.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut w, mut r) = conn.accept_bi().await.unwrap();
+    assert!(matches!(
+        read_msg(&mut r).await.unwrap(),
+        Some(Message::Hello { .. })
+    ));
+    write_msg(
+        &mut w,
+        &Message::Hello {
+            version: PROTOCOL_VERSION,
+            device_name: "stuck".into(),
+            shares: vec![SHARE],
+        },
+    )
+    .await
+    .unwrap();
+    write_msg(
+        &mut w,
+        &Message::Index {
+            share: SHARE,
+            entries,
+            full: true,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _w = w;
+        while let Ok(Some(_)) = read_msg(&mut r).await {}
+    });
+    while let Ok((mut bw, mut br)) = conn.accept_bi().await {
+        let (hang, asked) = (hang.clone(), asked.clone());
+        tokio::spawn(async move {
+            if let Ok(Some(Message::BlockRequest { .. })) = read_msg(&mut br).await {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if hang.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                let reply =
+                    Message::BlockResponse(synth_core::protocol::BlockResponse::Unavailable);
+                let _ = write_msg(&mut bw, &reply).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut bw).await;
+            }
+        });
+    }
+}
+
+// [S-CT-2] a peer that stays connected but never answers block requests costs one block
+// timeout (30 s, BLOCK_TIMEOUT in net.rs) for the file, not one per block that starts at it:
+// after its first timeout the other peer serves the rest. This test takes about 30 s. Without
+// that, half of the 48 blocks start at the stuck peer and wait 30 s in waves of the fetch
+// window (8): at least 90 s. The bound allows one extra timeout, for a fetch with only the
+// stuck peer as source that was in flight when it stopped answering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_peer_costs_one_block_timeout_per_file() {
+    let h = Harness::new();
+    h.net.set_link(dev(1), dev(2), false);
+    let a = h.start(Spec::rw(1, &[2])).await;
+    let data = big(48 * BLOCK_SIZE as usize, 5);
+    write(&h.root(1), "slow.raw", &data);
+    scan_all(&[&a]).await;
+    let entries = a.entries(&SHARE).unwrap();
+    let hang = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let server = tokio::spawn(hanging_block_server(
+        h.net.endpoint(dev(5)),
+        entries,
+        hang.clone(),
+        asked.clone(),
+    ));
+    // B learns of the file from the stuck peer first; its answers fail fast until A is
+    // reachable, so the measured fetch is one that has both peers as sources.
+    let b = h.start(Spec::rw(2, &[1, 5])).await;
+    wait_until("B asks the stuck peer", 10, || {
+        asked.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    // Stop answering between two of B's attempts, not during one.
+    loop {
+        let n = asked.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if asked.load(std::sync::atomic::Ordering::SeqCst) == n {
+            break;
+        }
+    }
+    hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.net.set_link(dev(1), dev(2), true);
+    let t0 = std::time::Instant::now();
+    wait_until("B has the file", 120, || {
+        std::fs::read(h.root(2).join("slow.raw")).ok().as_deref() == Some(&data[..])
+    })
+    .await;
+    let took = t0.elapsed();
+    assert!(
+        took < Duration::from_secs(75),
+        "took {took:?}: the stuck peer cost a 30 s block timeout more than once"
+    );
+    assert_eq!(Stats::get(&b.stats().blocks_fetched), 48);
+    server.abort();
+}
