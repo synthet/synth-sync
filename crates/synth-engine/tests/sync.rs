@@ -1306,8 +1306,9 @@ async fn watcher_triggers_scan_without_waiting_for_interval() {
 }
 
 // [S-CT-2] [S-CT-3] multi-source: a file held by two peers downloads from both, verified per
-// block. Blocks start at a rotated peer, so whichever index C receives first, each peer serves
-// some blocks; a fetch that asks one peer at a time would take them all from the first.
+// block. Blocks start at a rotated peer, so each peer serves some blocks; a fetch that asks one
+// peer at a time would take them all from the first. C's staging folder is blocked until it
+// holds both peers' indexes, so its fetch has both as sources whichever index came first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_source_download() {
     let h = Harness::new();
@@ -1329,9 +1330,22 @@ async fn multi_source_download() {
         Stats::get(&a.stats().blocks_served),
         Stats::get(&b.stats().blocks_served),
     );
+    // A file where C's staging folder goes makes every fetch fail until it is removed.
+    let staging = h.root(3).join(".synth").join("tmp");
+    std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
+    std::fs::write(&staging, b"not a folder").unwrap();
     let c = h.start(Spec::rw(3, &[1, 2])).await;
     h.net.set_link(dev(1), dev(3), true);
     h.net.set_link(dev(2), dev(3), true);
+    wait_until(
+        "C is connected to A and B and has tried the file",
+        20,
+        || connected(&c, 1) && connected(&c, 2) && !c.blocked(&SHARE).unwrap().is_empty(),
+    )
+    .await;
+    // Each peer sends its index right after the handshake.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_file(&staging).unwrap();
     wait_until("C has it", 20, || {
         std::fs::read(h.root(3).join("shoot/raw.nef"))
             .ok()
