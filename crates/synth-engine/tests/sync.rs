@@ -1500,6 +1500,18 @@ async fn a_block_no_peer_can_serve_stops_the_file() {
         "nothing was installed"
     );
     assert_eq!(Stats::get(&b.stats().blocks_fetched), 0);
+    // The fetch stopped with an error rather than asking forever.
+    wait_until(
+        "B lists the file as blocked by an unavailable block",
+        10,
+        || {
+            b.blocked(&SHARE)
+                .unwrap()
+                .iter()
+                .any(|(p, err)| p == "lost.raw" && err.contains("unavailable"))
+        },
+    )
+    .await;
     server.abort();
 }
 
