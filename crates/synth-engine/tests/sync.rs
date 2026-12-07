@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use synth_core::protocol::{self, Message, PROTOCOL_VERSION};
+use synth_core::protocol::{self, BlockResponse, Message, PROTOCOL_VERSION};
 use synth_core::{BLOCK_SIZE, DeviceId, EntryKind, FileEntry, RelPath, ShareId, VersionVector};
 use synth_engine::{Member, Node, NodeConfig, Role, ShareConfig, Stats};
 use synth_transport::memory::{DialMode, MemoryNetwork};
@@ -1306,8 +1306,9 @@ async fn watcher_triggers_scan_without_waiting_for_interval() {
 }
 
 // [S-CT-2] [S-CT-3] multi-source: a file held by two peers downloads from both, verified per
-// block. Which index C receives first is a race, so the split is printed, not asserted;
-// conservation (served == fetched) and content are asserted.
+// block. Blocks start at a rotated peer, so each peer serves some blocks; a fetch that asks one
+// peer at a time would take them all from the first. C's staging folder is blocked until it
+// holds both peers' indexes, so its fetch has both as sources whichever index came first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_source_download() {
     let h = Harness::new();
@@ -1329,9 +1330,22 @@ async fn multi_source_download() {
         Stats::get(&a.stats().blocks_served),
         Stats::get(&b.stats().blocks_served),
     );
+    // A file where C's staging folder goes makes every fetch fail until it is removed.
+    let staging = h.root(3).join(".synth").join("tmp");
+    std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
+    std::fs::write(&staging, b"not a folder").unwrap();
     let c = h.start(Spec::rw(3, &[1, 2])).await;
     h.net.set_link(dev(1), dev(3), true);
     h.net.set_link(dev(2), dev(3), true);
+    wait_until(
+        "C is connected to A and B and has tried the file",
+        20,
+        || connected(&c, 1) && connected(&c, 2) && !c.blocked(&SHARE).unwrap().is_empty(),
+    )
+    .await;
+    // Each peer sends its index right after the handshake.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_file(&staging).unwrap();
     wait_until("C has it", 20, || {
         std::fs::read(h.root(3).join("shoot/raw.nef"))
             .ok()
@@ -1349,6 +1363,156 @@ async fn multi_source_download() {
         fetched,
         "every fetched block was served exactly once"
     );
+    assert!(
+        sa >= 1 && sb >= 1,
+        "both peers serve blocks: {sa} from A, {sb} from B"
+    );
+}
+
+/// How a raw-protocol peer answers block requests.
+#[derive(Clone, Copy, Debug)]
+enum BadServe {
+    /// Data whose hash does not match the block.
+    WrongData,
+    Unavailable,
+}
+
+/// Raw-protocol peer `5`: accept node `b`'s dial, announce `entries`, then answer every block
+/// request the way `serve` says, counting the requests in `asked`.
+async fn bad_block_server(
+    peer: synth_transport::memory::MemoryTransport,
+    entries: Vec<FileEntry>,
+    serve: BadServe,
+    asked: Arc<std::sync::atomic::AtomicU64>,
+) {
+    let conn = tokio::time::timeout(Duration::from_secs(5), peer.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut w, mut r) = conn.accept_bi().await.unwrap();
+    assert!(matches!(
+        read_msg(&mut r).await.unwrap(),
+        Some(Message::Hello { .. })
+    ));
+    write_msg(
+        &mut w,
+        &Message::Hello {
+            version: PROTOCOL_VERSION,
+            device_name: "bad".into(),
+            shares: vec![SHARE],
+        },
+    )
+    .await
+    .unwrap();
+    write_msg(
+        &mut w,
+        &Message::Index {
+            share: SHARE,
+            entries,
+            full: true,
+        },
+    )
+    .await
+    .unwrap();
+    // Keep the control stream open; read and drop whatever b sends on it.
+    tokio::spawn(async move {
+        let _w = w;
+        while let Ok(Some(_)) = read_msg(&mut r).await {}
+    });
+    while let Ok((mut bw, mut br)) = conn.accept_bi().await {
+        let asked = asked.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(Message::BlockRequest { .. })) = read_msg(&mut br).await {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = match serve {
+                    BadServe::WrongData => BlockResponse::Data(vec![0xAB; 1024]),
+                    BadServe::Unavailable => BlockResponse::Unavailable,
+                };
+                let _ = write_msg(&mut bw, &Message::BlockResponse(reply)).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut bw).await;
+            }
+        });
+    }
+}
+
+// [S-CT-3] a peer that answers a block with the wrong data, or says it is unavailable, costs a
+// retry: the block comes from the other peer that has the file, and the file is correct.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_block_answers_fall_back_to_another_peer() {
+    for serve in [BadServe::WrongData, BadServe::Unavailable] {
+        let h = Harness::new();
+        h.net.set_link(dev(1), dev(2), false);
+        let a = h.start(Spec::rw(1, &[2])).await;
+        let data = big(4 * BLOCK_SIZE as usize, 7);
+        write(&h.root(1), "pic.raw", &data);
+        scan_all(&[&a]).await;
+        let entries = a.entries(&SHARE).unwrap();
+        // B learns of the file from the bad peer first, then from A as well.
+        let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let bad = h.net.endpoint(dev(5));
+        let server = tokio::spawn(bad_block_server(bad, entries, serve, asked.clone()));
+        let b = h.start(Spec::rw(2, &[1, 5])).await;
+        wait_until("B asks the bad peer for a block", 10, || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) > 0
+        })
+        .await;
+        h.net.set_link(dev(1), dev(2), true);
+        wait_until("B has the file from A", 20, || {
+            std::fs::read(h.root(2).join("pic.raw")).ok().as_deref() == Some(&data[..])
+        })
+        .await;
+        assert_eq!(
+            Stats::get(&b.stats().blocks_fetched),
+            4,
+            "{serve:?}: every block was fetched once, from A"
+        );
+        server.abort();
+    }
+}
+
+// [S-CT-3] when no connected peer can serve a block, the download stops with an error and
+// nothing is installed; it is retried later rather than finished with bad data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_no_peer_can_serve_stops_the_file() {
+    let h = Harness::new();
+    h.net.set_link(dev(1), dev(2), false);
+    let a = h.start(Spec::rw(1, &[])).await;
+    let data = big(2 * BLOCK_SIZE as usize, 9);
+    write(&h.root(1), "lost.raw", &data);
+    scan_all(&[&a]).await;
+    let entries = a.entries(&SHARE).unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bad = h.net.endpoint(dev(5));
+    let server = tokio::spawn(bad_block_server(
+        bad,
+        entries,
+        BadServe::Unavailable,
+        asked.clone(),
+    ));
+    let b = h.start(Spec::rw(2, &[5])).await;
+    // Two rounds of requests: the first fetch failed and the puller tried the file again.
+    wait_until("B retries the file", 15, || {
+        asked.load(std::sync::atomic::Ordering::SeqCst) > 2
+    })
+    .await;
+    assert!(
+        !h.root(2).join("lost.raw").exists(),
+        "nothing was installed"
+    );
+    assert_eq!(Stats::get(&b.stats().blocks_fetched), 0);
+    // The fetch stopped with an error rather than asking forever.
+    wait_until(
+        "B lists the file as blocked by an unavailable block",
+        10,
+        || {
+            b.blocked(&SHARE)
+                .unwrap()
+                .iter()
+                .any(|(p, err)| p == "lost.raw" && err.contains("unavailable"))
+        },
+    )
+    .await;
+    server.abort();
 }
 
 fn connected(node: &Node, n: u8) -> bool {

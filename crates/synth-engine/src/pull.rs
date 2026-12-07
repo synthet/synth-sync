@@ -448,7 +448,6 @@ fn index_collision(
     Ok(None)
 }
 
-/// Assemble `e` in the staging area, reusing verified local data ([S-CT-3], [S-CT-4]).
 /// Block requests in flight per file. One request per round trip capped the engine at about
 /// 30% of raw transport throughput; a small window hides the latency without large buffers
 /// (at most this many 1 MiB blocks are held in memory per file).
@@ -593,6 +592,7 @@ async fn fetch_blocks(
     Ok(())
 }
 
+/// Assemble `e` in the staging area, reusing verified local data ([S-CT-3], [S-CT-4]).
 async fn fetch(
     inner: &Arc<Inner>,
     share: &ShareId,
