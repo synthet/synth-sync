@@ -84,6 +84,58 @@ Run the daemon on both devices:
 ./target/release/synth-sync --home ~/.synth-a daemon --status-every 10
 ```
 
+### Firewall (Windows)
+
+Peers dial the listen port over UDP (QUIC), so each PC needs one inbound UDP rule for it, on
+the **Private** profile only. Adding it needs administrator rights; run this once in an
+elevated PowerShell, with your own port:
+
+```powershell
+New-NetFirewallRule -DisplayName "Synth Sync (UDP 22000)" -Direction Inbound -Protocol UDP -LocalPort 22000 -Profile Private -Action Allow
+```
+
+Check that Windows lists your LAN as a Private network (Settings > Network & internet); the rule
+does nothing on a Public one. Synth Sync never adds or changes firewall rules itself.
+
+### A second address (overlay VPN)
+
+A peer can have several addresses, and a dial uses all of them, so an address that never answers
+does not hold up the others. If the PCs share an overlay VPN such as WireGuard, add each peer's overlay address
+as a second `--addr`, so a laptop away from the LAN is still reached, with no relay and no
+discovery:
+
+```bash
+./target/release/synth-sync --home ~/.synth-a peer add DEVICE_B_ID --addr 192.168.1.20:22000 --addr 10.8.0.2:22000 --share SHARE_ID
+```
+
+Running `peer add` again for a known peer adds the new addresses to the ones it has. It also
+sets the peer's role again, to `rw` unless you pass `--role ro`, so repeat `--role ro` for a
+read-only peer. `--addr`
+also takes `host:port` (for example `pc.lan:22000`), which is resolved at every dial. Restart the
+daemon or tray to use the new addresses. The overlay port must be open in the VPN's own rules
+too, and Windows may class the VPN adapter as a Public network, where the Private-only
+firewall rule above does not apply.
+
+### Compare copies (`manifest`)
+
+`manifest` prints one line per regular file, `path<TAB>size<TAB>blake3`, sorted, with LF line
+endings, so the output of two devices can be compared with any diff tool:
+
+```bash
+synth-sync --home ~/.synth-a manifest ~/Photos --share SHARE_ID > a.txt
+synth-sync --home ~/.synth-b manifest /srv/photos --share SHARE_ID > b.txt
+diff a.txt b.txt
+```
+
+It skips `.synth` and the built-in ignore patterns, and with `--share` the share's own patterns
+too. Conflict copies (`*.sync-conflict-*`) are listed and summarised on stderr;
+`--fail-on-conflicts` makes it exit with code 3 when there are any. It reads files only and
+works while the daemon runs.
+
+On Windows, redirect from `cmd` or Git Bash. Windows PowerShell's `>` rewrites the output as
+UTF-16 with CRLF line endings, so it no longer matches a manifest made elsewhere
+(`cmd /c "synth-sync manifest <dir> --share SHARE_ID > a.txt"` works from PowerShell).
+
 ## Tray app (Windows)
 
 `synth-sync-tray --home <home>` runs the node with a notification-area icon instead of a
@@ -140,7 +192,8 @@ internet and fails if any non-loopback destination is contacted.
 - Tombstones are never garbage-collected.
 - About 2.0–2.3 Gbit/s end to end on loopback for one large file (see scorecard). The rest of the
   time goes to the final whole-file hash and fsync, which are kept on purpose.
-- No filesystem watcher yet (periodic scan only, 10 s by default), no local API.
+- No local API. A filesystem watcher triggers scans; the periodic scan (10 s by default) stays
+  as the safety net.
 - The symlink-safety check is check-then-use (spec [S-PA-2] lists the `openat2` follow-up).
 
 ## License

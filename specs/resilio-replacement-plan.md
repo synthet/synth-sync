@@ -1,6 +1,6 @@
 # Plan: replace a Resilio Sync deployment with Synth Sync
 
-**Status:** Draft 1 · 2026-11-29 · Owner: repository maintainer
+**Status:** Draft 1 · 2026-11-29, status lines updated 2026-12-07 · Owner: repository maintainer
 **Scope:** One existing Resilio Sync share, replicated read-write among three Windows 11 PCs
 (two desktops, A and B, and one laptop, C). It holds a few GB in a few thousand files, and
 other tools on those PCs depend on its folder path. Rule tags refer to
@@ -29,21 +29,21 @@ Synth Sync is "done" for this deployment when every point below holds:
 | Ignore list (`.sync/IgnoreList`) | **Done this session** ([S-IG-*]) | — |
 | Windows paths, case-insensitive NTFS | **Fixed this session** ([S-PA-3]) | — |
 | Locked/unreadable files, unplugged drives | **Fixed this session** ([S-SM-4], [S-SM-5]) | — |
-| Archive of deleted/replaced files (`.sync/Archive`) | **Missing** | P1.1 |
-| Runs in background at logon | **Missing** | P2.1 |
-| Near-real-time propagation | Periodic scan (10 s default) | P2.3 |
+| Archive of deleted/replaced files (`.sync/Archive`) | **Done**: versions area ([S-TB-5]) | P1.1 |
+| Runs in background at logon | **Done**: tray app, start at logon | P2.1 |
+| Near-real-time propagation | **Done**: watcher, periodic scan as safety net | P2.3 |
 | Reaching the laptop off the home LAN | **Undecided**: static `IP:port` only | P2.4 |
-| Status at a glance | `status --json` only, no scan problems listed | P1.2 |
+| Status at a glance | **Done**: tray status dot; scan problems in `status --json` | P1.2 |
 
 ## 3. Files and areas to touch
 
 | Area | Files |
 |---|---|
-| Versions area | `crates/synth-fs/src/lib.rs` (move-aside helper), `crates/synth-engine/src/pull.rs` (call sites in `apply` and `mismatch`), new `crates/synth-engine/src/versions.rs` (retention sweep) |
+| Versions area | `crates/synth-fs/src/lib.rs` (move-aside helper), `crates/synth-engine/src/pull.rs` (call sites in `apply` and `mismatch`, hourly retention sweep calling `synth_fs::sweep_versions`) |
 | Scan problems in status | `crates/synth-store/src/lib.rs` (`local_problems` table), `crates/synth-engine/src/scan.rs`, `crates/synth-cli/src/main.rs` (`status`) |
 | Key protection | `crates/synth-cli/src/main.rs` (`init`) |
-| Service / autostart | new `crates/synth-cli/src/service.rs` (`service install|uninstall|status`), `--log-file` option |
-| Watcher | `crates/synth-engine/src/watch.rs` (`notify` crate, debounced `request_scan`) |
+| Service / autostart | `crates/synth-cli/src/bin/synth-sync-tray.rs`, `logon.rs` (`install`, `autostart install|uninstall|status`), `logfile.rs` (log rotation) |
+| Watcher | `crates/synth-engine/src/fswatch.rs` (`notify` crate, calls `request_scan`) |
 | Reachability | `crates/synth-transport-iroh/src/lib.rs` only if a relay or LAN discovery is chosen |
 | Docs | `README.md`, `specs/sync-semantics.md` |
 
@@ -94,24 +94,30 @@ file with matching hash, edits in about 10 s (the scan interval).*
 
 ### Phase 2: operations (blocks cutover)
 
-- **P2.1 Autostart.** *(Done 2026-11-29 as the `synth-sync-tray` app plus `synth-sync autostart`,
-  following the owner's other tray tools.)* `synth-sync service install` registers a per-user Scheduled Task (at
-  logon, restart on failure, no window) rather than a Windows service. The task runs as the
-  user who owns the share, so file ACLs and profile paths behave as they do for Resilio. Add
-  `--log-file` with size-based rotation.
-- **P2.2 Firewall.** Document one inbound UDP rule for the listen port, Private profile only.
-  Adding it needs administrator rights and stays a manual step.
-- **P2.3 Watcher.** *(Done 2026-11-29: a change on one PC reached another in 1.7 s.)* `ReadDirectoryChangesW` via `notify`, debounced (500 ms) into
-  `request_scan`; the periodic full scan stays as the safety net ([S-SM-2]). Later, rescan
+- **P2.1 Autostart.** *(Done 2026-11-29 as the `synth-sync-tray` app plus `synth-sync install` and
+  `synth-sync autostart`, following the owner's other tray tools; log rotation done 2026-12-06.)*
+  `synth-sync install` copies the programs to the per-user Programs folder and registers a
+  per-user logon task for the tray, rather than a Windows service. The task runs as the user who
+  owns the share, so file ACLs and profile paths behave as they do for Resilio. The tray writes
+  `<home>/synth-sync.log` and rotates it at 10 MB while it runs, keeping one old file.
+- **P2.2 Firewall.** *(Documented 2026-12-07 in the README, "Firewall (Windows)".)* One inbound
+  UDP rule for the listen port, Private profile only. Adding it needs administrator rights and
+  stays a manual step.
+- **P2.3 Watcher.** *(Done 2026-11-29: a change on one PC reached another in 1.7 s.)* `ReadDirectoryChangesW` via `notify`, calling `request_scan`
+  (events during a scan coalesce into one pending scan); the periodic full scan stays as the safety net ([S-SM-2]). Later, rescan
   only the touched paths.
 - **P2.4 Reachability (decision needed, §9 Q1).** The options, in order of preference:
   (a) if the PCs already share an overlay VPN (WireGuard or similar), add each peer's overlay
-  address as a second `--addr`; no code change, still private mode. (b) Otherwise run one
+  address as a second `--addr` (README, "A second address"; tested by
+  `dials_alternate_addresses`); no code change, still private mode. (b) Otherwise run one
   self-hosted `iroh-relay` on a machine the owner controls and add it with `relay-add`.
   (c) LAN discovery via mDNS only reduces manual address upkeep; it does not help off-LAN.
 - **P2.5 Reconnect behaviour.** *(Done 2026-11-29 as QUIC keep-alive 2 s / idle timeout 6 s:
-  a restarted peer is connected again in about 7 s, previously about 15 s of rejected dials.)* Exponential backoff per peer address, and a fast re-dial on
-  network-change events, so the laptop resumes quickly after sleep or a Wi-Fi change.
+  a restarted peer is connected again in about 7 s, previously about 15 s of rejected dials.
+  Per-peer exponential backoff capped at 10 s, and a re-dial on wake from sleep, done
+  2026-12-06 ([S-IX-5], [S-IX-6]). A re-dial when network interfaces change is still open.)*
+  Exponential backoff per peer, and a fast re-dial on network-change events, so the laptop
+  resumes quickly after sleep or a Wi-Fi change.
 
 ### Phase 3: trial (≥ 7 days, Resilio still authoritative)
 
@@ -119,7 +125,8 @@ file with matching hash, edits in about 10 s (the scan interval).*
    excluding `.sync`). Run Synth Sync on the three trial copies only.
 2. Each day, edit, rename and delete test files under a `trial/` subfolder on every device,
    including concurrent edits. Compare a BLAKE3 manifest of the trial copies across devices
-   with a script, and check that no unexpected `*.sync-conflict-*` files appear.
+   with `synth-sync manifest` (README, "Compare copies"), and check that no unexpected
+   `*.sync-conflict-*` files appear (`--fail-on-conflicts`).
 3. Exit criteria: identical manifests, no unexplained conflicts or blocked paths, the versions
    area holding every replaced file, and the laptop resyncing after sleep and network changes.
 
@@ -129,7 +136,8 @@ file with matching hash, edits in about 10 s (the scan interval).*
 2. Confirm the three real share folders are identical (same manifest script). Resolve any
    difference by hand first.
 3. On each device run `share join` (A: `share create`) on the **existing** share path, add the
-   peers, then `service install`. Identical content converges with no transfer and no
+   peers, then `synth-sync install` on that device (never remotely; see the README). Identical
+   content converges with no transfer and no
    conflicts: identical first scans merge by [S-RC-1]
    (`identical_seed_converges_without_transfer_or_conflicts`).
 4. The share's root-level rules must allow the new `.synth/` directory. It stays local and is
@@ -158,13 +166,13 @@ Uninstall Resilio, delete `.sync/` from each device (local only, since it is ign
 |---|---|---|
 | AC-1 | A remote delete moves the local file to the versions area | `crates/synth-engine/tests/sync.rs` :: `remote_delete_keeps_version` |
 | AC-2 | A remote overwrite keeps the previous content as a version | `sync.rs` :: `remote_overwrite_keeps_version` |
-| AC-3 | Versions older than the retention window are removed, newer kept | `crates/synth-engine/src/versions.rs` :: `sweep_respects_retention` |
+| AC-3 | Versions older than the retention window are removed, newer kept | `crates/synth-fs/src/lib.rs` :: `sweep_respects_retention` |
 | AC-4 | Unreadable paths and detached shares appear in `status --json` and clear when fixed | `sync.rs` :: `status_reports_scan_problems` |
-| AC-5 | `init` leaves `secret.key` readable only by owner/SYSTEM/Administrators | `crates/synth-cli/tests/init.rs` :: `secret_key_acl_is_owner_only` (Windows) |
+| AC-5 | `init` leaves `secret.key` readable only by owner/SYSTEM/Administrators | `crates/synth-cli/src/keyacl.rs` :: `restricted_key_passes_verify`, `readable_key_is_refused`, `unrestricted_key_is_refused` |
 | AC-6 | A batch tombstoning more than the limit is held, not applied | `sync.rs` :: `mass_delete_from_peer_is_held` |
-| AC-7 | A file change triggers a scan without waiting for the interval | `sync.rs` :: `watcher_triggers_scan` |
-| AC-8 | A peer reachable only at its second address is connected | `sync.rs` :: `dials_alternate_addresses` |
-| AC-9 | Identical seeds converge with no transfer or conflicts | `sync.rs` :: `identical_seed_converges_without_transfer_or_conflicts` (**exists**) |
+| AC-7 | A file change triggers a scan without waiting for the interval | `sync.rs` :: `watcher_triggers_scan_without_waiting_for_interval` |
+| AC-8 | A peer reachable only at its second address is connected | `crates/synth-transport-iroh/tests/iroh_sync.rs` :: `dials_alternate_addresses` (the memory transport ignores addresses) |
+| AC-9 | Identical seeds converge with no transfer or conflicts | `sync.rs` :: `identical_seed_converges_without_transfer_or_conflicts` |
 
 ## 7. Task breakdown
 
@@ -174,7 +182,8 @@ parallel; P2.4 waits for the decision in §9.
 ## 8. Rollback
 
 At any point before Phase 5: stop the Synth Sync task on all three devices
-(`service uninstall`), delete `.synth/` from each share root, re-enable and start Resilio.
+(`synth-sync autostart uninstall`, then **Quit** in the tray menu), delete `.synth/` from each
+share root, re-enable and start Resilio.
 Resilio re-indexes the unchanged folder. Versions written by Synth Sync live in `.synth/`;
 copy out anything needed before deleting it.
 
