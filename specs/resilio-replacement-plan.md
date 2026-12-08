@@ -32,7 +32,7 @@ Synth Sync is "done" for this deployment when every point below holds:
 | Archive of deleted/replaced files (`.sync/Archive`) | **Done**: versions area ([S-TB-5]) | P1.1 |
 | Runs in background at logon | **Done**: tray app, start at logon | P2.1 |
 | Near-real-time propagation | **Done**: watcher, periodic scan as safety net | P2.3 |
-| Reaching the laptop off the home LAN | **Undecided**: static `IP:port` only | P2.4 |
+| Reaching the laptop off the home LAN | **Undecided**: configured `IP:port` or `host:port` only | P2.4 |
 | Status at a glance | **Done**: tray status dot; scan problems in `status --json` | P1.2 |
 
 ## 3. Files and areas to touch
@@ -43,7 +43,7 @@ Synth Sync is "done" for this deployment when every point below holds:
 | Scan problems in status | `crates/synth-store/src/lib.rs` (`local_problems` table), `crates/synth-engine/src/scan.rs`, `crates/synth-cli/src/main.rs` (`status`) |
 | Key protection | `crates/synth-cli/src/main.rs` (`init`) |
 | Service / autostart | `crates/synth-cli/src/bin/synth-sync-tray.rs`, `logon.rs` (`install`, `autostart install|uninstall|status`), `logfile.rs` (log rotation) |
-| Watcher | `crates/synth-engine/src/fswatch.rs` (`notify` crate, calls `request_scan`) |
+| Watcher | `crates/synth-engine/src/fswatch.rs` (`notify` crate, wakes the scan loop) |
 | Reachability | `crates/synth-transport-iroh/src/lib.rs` only if a relay or LAN discovery is chosen |
 | Docs | `README.md`, `specs/sync-semantics.md` |
 
@@ -89,7 +89,7 @@ file with matching hash, edits in about 10 s (the scan interval).*
   user, SYSTEM and Administrators, then verify the ACL before the daemon starts; refuse if
   anyone else can read it.
 - **P1.4 Index sanity limit.** Refuse to apply an incoming batch that would tombstone more than
-  a configurable share of live files (default 50%) without an operator `--accept`. This is
+  a configurable share of live files (default 50%) without an operator's `share accept-deletes`. This is
   the network-side twin of [S-SM-4].
 
 ### Phase 2: operations (blocks cutover)
@@ -103,7 +103,7 @@ file with matching hash, edits in about 10 s (the scan interval).*
 - **P2.2 Firewall.** *(Documented 2026-12-07 in the README, "Firewall (Windows)".)* One inbound
   UDP rule for the listen port, Private profile only. Adding it needs administrator rights and
   stays a manual step.
-- **P2.3 Watcher.** *(Done 2026-11-29: a change on one PC reached another in 1.7 s.)* `ReadDirectoryChangesW` via `notify`, calling `request_scan`
+- **P2.3 Watcher.** *(Done 2026-11-29: a change on one PC reached another in 1.7 s.)* `ReadDirectoryChangesW` via `notify`, waking the scan loop
   (events during a scan coalesce into one pending scan); the periodic full scan stays as the safety net ([S-SM-2]). Later, rescan
   only the touched paths.
 - **P2.4 Reachability (decision needed, §9 Q1).** The options, in order of preference:
@@ -115,7 +115,9 @@ file with matching hash, edits in about 10 s (the scan interval).*
 - **P2.5 Reconnect behaviour.** *(Done 2026-11-29 as QUIC keep-alive 2 s / idle timeout 6 s:
   a restarted peer is connected again in about 7 s, previously about 15 s of rejected dials.
   Per-peer exponential backoff capped at 10 s, and a re-dial on wake from sleep, done
-  2026-12-06 ([S-IX-5], [S-IX-6]). A re-dial when network interfaces change is still open.)*
+  2026-12-06 ([S-IX-5], [S-IX-6]). A re-dial when this device's interface addresses change
+  (checked every 2 s), and a backoff reset only once the control handshake completes, done
+  2026-12-07 ([S-IX-5], [S-IX-6]).)*
   Exponential backoff per peer, and a fast re-dial on network-change events, so the laptop
   resumes quickly after sleep or a Wi-Fi change.
 
@@ -133,7 +135,7 @@ file with matching hash, edits in about 10 s (the scan interval).*
 ### Phase 4: cutover (owner performs it, one device at a time)
 
 1. Stop Resilio on all three devices and disable its autostart. Leave it installed.
-2. Confirm the three real share folders are identical (same manifest script). Resolve any
+2. Confirm the three real share folders are identical (`synth-sync manifest`, as in Phase 3). Resolve any
    difference by hand first.
 3. On each device run `share join` (A: `share create`) on the **existing** share path, add the
    peers, then `synth-sync install` on that device (never remotely; see the README). Identical
