@@ -1709,3 +1709,49 @@ async fn a_hung_peer_costs_one_block_timeout_per_file() {
     assert_eq!(Stats::get(&b.stats().blocks_fetched), 48);
     server.abort();
 }
+
+// [S-IX-6]: a change of this device's network addresses skips the rest of the backoff and
+// dials at once, like a resume from sleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_change_skips_the_remaining_backoff() {
+    let h = Harness::new();
+    h.net.set_dial(dev(1), dev(2), DialMode::Refuse);
+    // 2 cannot dial 1, so only 1's dial can connect them.
+    h.net.set_dial(dev(2), dev(1), DialMode::Hang);
+    let cap = |c: &mut NodeConfig| c.dial_backoff_max = Duration::from_secs(30);
+    let a = h.start_with(Spec::rw(1, &[2]), cap).await;
+    let _b = h.start_with(Spec::rw(2, &[1]), cap).await;
+    // Dials at about 0, 0.05, 0.15, 0.35, 0.75, 1.55 and 3.15 s; the next one is due at 6.35 s.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    h.net.set_dial(dev(1), dev(2), DialMode::Normal);
+    let t0 = std::time::Instant::now();
+    h.net.change_interfaces(dev(1));
+    wait_until("1 connects to 2", 8, || connected(&a, 2)).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "took {:?}; without the reset the next dial is about 2.3 s away",
+        t0.elapsed()
+    );
+}
+
+// [S-IX-6]: after a network change the dial delay restarts at the dial interval, so a peer
+// that is still unreachable is retried several times at once rather than once per long wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_change_resets_the_dial_delay() {
+    let h = Harness::new();
+    h.net.set_dial(dev(1), dev(2), DialMode::Refuse);
+    h.net.set_dial(dev(2), dev(1), DialMode::Hang);
+    let cap = |c: &mut NodeConfig| c.dial_backoff_max = Duration::from_secs(30);
+    let _a = h.start_with(Spec::rw(1, &[2]), cap).await;
+    let _b = h.start_with(Spec::rw(2, &[1]), cap).await;
+    // The last dial was at about 3.15 s and the next is due at 6.35 s.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let before = h.net.dial_attempts(dev(1), dev(2));
+    h.net.change_interfaces(dev(1));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = h.net.dial_attempts(dev(1), dev(2)) - before;
+    assert!(
+        after >= 3,
+        "only {after} dials in the second after the change"
+    );
+}

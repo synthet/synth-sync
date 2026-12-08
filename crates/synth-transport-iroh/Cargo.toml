@@ -13,6 +13,8 @@ async-trait = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 rand = { workspace = true }
+# Already in the tree through iroh's netwatch; used to notice interface address changes.
+netdev = "0.47"
 
 [dev-dependencies]
 synth-engine = { workspace = true }

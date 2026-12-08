@@ -336,6 +336,7 @@ impl Node {
             inner.spawn(net::dial_peer(inner.clone(), peer));
         }
         inner.spawn(net::wake_watch(inner.clone()));
+        inner.spawn(net::network_watch(inner.clone()));
         if inner.cfg.watch {
             *inner.watchers.lock().unwrap() = fswatch::start(&inner);
         }

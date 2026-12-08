@@ -38,6 +38,62 @@ pub struct IrohTransport {
     ep: Endpoint,
     incoming: Mutex<mpsc::Receiver<Arc<dyn Connection>>>,
     accept_task: tokio::task::JoinHandle<()>,
+    net_changes: tokio::sync::watch::Sender<u64>,
+    net_task: tokio::task::JoinHandle<()>,
+}
+
+/// How often this device's interface addresses are compared with the last look.
+const INTERFACE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Interface name and addresses of every interface that is up, sorted, so two looks at an
+/// unchanged network compare equal.
+type InterfaceSnapshot = Vec<(String, Vec<std::net::IpAddr>)>;
+
+fn normalize(mut snap: InterfaceSnapshot) -> InterfaceSnapshot {
+    for (_, addrs) in &mut snap {
+        addrs.sort();
+        addrs.dedup();
+    }
+    snap.sort();
+    snap
+}
+
+fn interface_snapshot() -> InterfaceSnapshot {
+    normalize(
+        netdev::get_interfaces()
+            .into_iter()
+            .filter(|i| i.is_up())
+            .map(|i| {
+                let v4 = i.ipv4.iter().map(|n| std::net::IpAddr::V4(n.addr()));
+                let v6 = i.ipv6.iter().map(|n| std::net::IpAddr::V6(n.addr()));
+                (i.name, v4.chain(v6).collect())
+            })
+            .collect(),
+    )
+}
+
+/// Take `snapshot` every `period` and bump `tx` when it differs from the last one ([S-IX-6]).
+async fn watch_interfaces<F>(
+    tx: tokio::sync::watch::Sender<u64>,
+    period: std::time::Duration,
+    snapshot: F,
+) where
+    F: Fn() -> InterfaceSnapshot + Clone + Send + 'static,
+{
+    let mut last = tokio::task::spawn_blocking(snapshot.clone())
+        .await
+        .unwrap_or_default();
+    loop {
+        tokio::time::sleep(period).await;
+        let Ok(now) = tokio::task::spawn_blocking(snapshot.clone()).await else {
+            continue;
+        };
+        if now != last {
+            tracing::info!("network interface addresses changed");
+            last = now;
+            tx.send_modify(|n| *n += 1);
+        }
+    }
 }
 
 impl IrohTransport {
@@ -91,10 +147,18 @@ impl IrohTransport {
                 });
             }
         });
+        let net_changes = tokio::sync::watch::channel(0).0;
+        let net_task = tokio::spawn(watch_interfaces(
+            net_changes.clone(),
+            INTERFACE_POLL,
+            interface_snapshot,
+        ));
         Ok(IrohTransport {
             ep,
             incoming: Mutex::new(rx),
             accept_task,
+            net_changes,
+            net_task,
         })
     }
 
@@ -159,8 +223,76 @@ impl Transport for IrohTransport {
     fn local_addrs(&self) -> Vec<SocketAddr> {
         self.ep.bound_sockets()
     }
+    fn network_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.net_changes.subscribe()
+    }
     async fn close(&self) {
         self.accept_task.abort();
+        self.net_task.abort();
         self.ep.close().await;
+    }
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn snapshots_ignore_order_and_duplicates() {
+        let a: IpAddr = "192.168.1.10".parse().unwrap();
+        let b: IpAddr = "fe80::1".parse().unwrap();
+        let one = normalize(vec![("wifi".into(), vec![b, a]), ("eth".into(), vec![])]);
+        let two = normalize(vec![("eth".into(), vec![]), ("wifi".into(), vec![a, b, a])]);
+        assert_eq!(one, two);
+        let moved = normalize(vec![
+            ("eth".into(), vec![]),
+            ("wifi".into(), vec!["192.168.1.11".parse().unwrap(), b]),
+        ]);
+        assert_ne!(one, moved, "a new address is a change");
+    }
+
+    /// The poller bumps the counter once per change, not once per look.
+    #[tokio::test]
+    async fn the_poller_signals_each_change_once() {
+        let wifi = |a: &str| vec![("wifi".to_string(), vec![a.parse::<IpAddr>().unwrap()])];
+        let looks = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            wifi("10.0.0.2"),
+            wifi("10.0.0.2"),
+            wifi("10.0.0.2"),
+            wifi("192.168.1.10"),
+        ])));
+        let last = wifi("192.168.1.10");
+        let source = {
+            let looks = looks.clone();
+            move || {
+                looks
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| last.clone())
+            }
+        };
+        let tx = tokio::sync::watch::channel(0).0;
+        let mut rx = tx.subscribe();
+        let task = tokio::spawn(watch_interfaces(
+            tx,
+            std::time::Duration::from_millis(10),
+            source,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.changed())
+            .await
+            .expect("no change signalled")
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(*rx.borrow(), 1, "one change, signalled once");
+        assert!(looks.lock().unwrap().is_empty());
+        task.abort();
+    }
+
+    /// Two looks at this machine's interfaces, moments apart, agree.
+    #[test]
+    fn a_snapshot_of_this_machine_is_stable() {
+        assert_eq!(interface_snapshot(), interface_snapshot());
     }
 }

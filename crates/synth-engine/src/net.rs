@@ -50,6 +50,17 @@ pub(crate) async fn wake_watch(inner: Arc<Inner>) {
     }
 }
 
+/// Redial every peer when this device's network interface addresses change ([S-IX-6]): a
+/// peer that was unreachable from the old network may be reachable from the new one, and its
+/// backoff may have grown to the cap meanwhile.
+pub(crate) async fn network_watch(inner: Arc<Inner>) {
+    let mut changes = inner.transport.network_changes();
+    while changes.changed().await.is_ok() {
+        tracing::info!("network addresses changed; dialing peers now");
+        inner.redial();
+    }
+}
+
 /// Keep one peer connected for the life of the node ([S-IX-5]). Each peer has its own task,
 /// so a dial that hangs never delays the others. After a failed dial the wait doubles up to
 /// `dial_backoff_max`. Any connection with the peer, inbound included, resets it, and so

@@ -261,9 +261,9 @@ authorized `ReadWrite` member.
   starting at the dial interval and capped at `dial_backoff_max` (default 10 s). Any connection
   with the peer, inbound or outbound, resets the wait to the dial interval.
 - **[S-IX-6]** When the wall clock jumps (the device resumed from sleep, or its clock was set),
-  or a redial is requested, every peer's wait resets, dials in progress are abandoned, and
-  unconnected peers are dialed at once. *(future)* a change of the device's network addresses
-  triggers the same reset.
+  the device's network interface addresses change (a Wi-Fi switch, a VPN coming up), or a
+  redial is requested, every peer's wait resets, dials in progress are abandoned, and
+  unconnected peers are dialed at once.
 
 ## 10. Ignore patterns
 
