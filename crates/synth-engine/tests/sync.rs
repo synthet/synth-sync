@@ -1764,3 +1764,53 @@ async fn a_rejected_handshake_still_backs_off() {
     );
     rejecter.abort();
 }
+
+// [S-IX-5]: after dials backed off to a long wait, a connection that then drops is redialed
+// within the dial interval, not after the wait the failed dials had built up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_connection_is_redialed_at_once_after_a_backoff() {
+    let h = Harness::new();
+    h.net.set_dial(dev(1), dev(2), DialMode::Refuse);
+    // 2 cannot dial 1, so only 1's dial can connect them.
+    h.net.set_dial(dev(2), dev(1), DialMode::Hang);
+    let cap = |c: &mut NodeConfig| c.dial_backoff_max = Duration::from_secs(30);
+    let a = h.start_with(Spec::rw(1, &[2]), cap).await;
+    let _b = h.start_with(Spec::rw(2, &[1]), cap).await;
+    // Dials at about 0, 0.05, 0.15, 0.35, 0.75, 1.55 and 3.15 s; the next one is due at 6.35 s.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    h.net.set_dial(dev(1), dev(2), DialMode::Normal);
+    wait_until("1 connects to 2", 8, || connected(&a, 2)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.net.set_link(dev(1), dev(2), false);
+    wait_until("1 sees the connection drop", 5, || !connected(&a, 2)).await;
+    h.net.set_link(dev(1), dev(2), true);
+    let t0 = std::time::Instant::now();
+    wait_until("1 reconnects to 2", 10, || connected(&a, 2)).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "took {:?} to redial a dropped connection",
+        t0.elapsed()
+    );
+}
+
+// [S-IX-6]: after a network change the dial delay restarts at the dial interval, so a peer
+// that is still unreachable is retried several times at once rather than once per long wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_change_resets_the_dial_delay() {
+    let h = Harness::new();
+    h.net.set_dial(dev(1), dev(2), DialMode::Refuse);
+    h.net.set_dial(dev(2), dev(1), DialMode::Hang);
+    let cap = |c: &mut NodeConfig| c.dial_backoff_max = Duration::from_secs(30);
+    let _a = h.start_with(Spec::rw(1, &[2]), cap).await;
+    let _b = h.start_with(Spec::rw(2, &[1]), cap).await;
+    // The last dial was at about 3.15 s and the next is due at 6.35 s.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let before = h.net.dial_attempts(dev(1), dev(2));
+    h.net.change_interfaces(dev(1));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = h.net.dial_attempts(dev(1), dev(2)) - before;
+    assert!(
+        after >= 3,
+        "only {after} dials in the second after the change"
+    );
+}

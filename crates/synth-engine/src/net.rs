@@ -87,9 +87,10 @@ pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
             };
             match attempt {
                 // A connection counts only once its control handshake completes, which bumps
-                // the peer's connection count above; until then it backs off like a failure, so
-                // a peer that accepts and then rejects the handshake isn't redialed at full rate.
-                Some(_) => {
+                // the peer's connection count and ends the wait below; until then it backs off
+                // like a failure, so a peer that accepts and then rejects the handshake isn't
+                // redialed at full rate.
+                Some(()) => {
                     let w = delay;
                     delay = next_delay(delay, base, cap);
                     w
@@ -101,33 +102,43 @@ pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
                 }
             }
         };
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
-            _ = redial.changed() => delay = base,
+        // Sleep `wait`, checking every dial interval whether a connection with the peer has
+        // completed its handshake since: that resets the backoff ([S-IX-5]) and has to cut a long
+        // wait short, or a connection that drops soon after would be redialed only after it.
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() || inner.conn_gen(&peer.id) != seen {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(left.min(base)) => {}
+                _ = redial.changed() => {
+                    delay = base;
+                    break;
+                }
+            }
         }
     }
 }
 
-/// One dial. True when it produced a connection, even one that [S-IX-4] then closes in
-/// favour of another connection with the same peer.
-async fn dial_once(inner: &Arc<Inner>, peer: &PeerAddr) -> bool {
+/// One dial. A connection it produces resets the backoff only once its control handshake
+/// completes ([S-IX-5]), so the caller learns nothing from the outcome.
+async fn dial_once(inner: &Arc<Inner>, peer: &PeerAddr) {
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, inner.transport.connect(peer)).await {
         Ok(Ok(conn)) => {
             if conn.remote_id() != peer.id {
                 tracing::warn!("dialed {} but authenticated {}", peer.id, conn.remote_id());
                 conn.close();
-                return false;
+                return;
             }
             handle_conn(inner, conn, inner.me);
-            true
         }
         Ok(Err(e)) => {
             tracing::debug!(peer = %peer.id, "dial failed: {e:#}");
-            false
         }
         Err(_) => {
             tracing::debug!(peer = %peer.id, "dial timed out");
-            false
         }
     }
 }
