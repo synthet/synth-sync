@@ -117,7 +117,7 @@ file with matching hash, edits in about 10 s (the scan interval).*
   Per-peer exponential backoff capped at 10 s, and a re-dial on wake from sleep, done
   2026-12-06 ([S-IX-5], [S-IX-6]). A re-dial when this device's interface addresses change
   (checked every 2 s), and a backoff reset only once the control handshake completes, done
-  2026-12-08 ([S-IX-5], [S-IX-6]).)*
+  2026-12-07 ([S-IX-5], [S-IX-6]).)*
   Exponential backoff per peer, and a fast re-dial on network-change events, so the laptop
   resumes quickly after sleep or a Wi-Fi change.
 
