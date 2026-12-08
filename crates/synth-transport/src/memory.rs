@@ -25,6 +25,8 @@ struct NetState {
     /// Per direction: (dialer, dialed).
     dial_modes: HashMap<(DeviceId, DeviceId), DialMode>,
     dial_attempts: HashMap<(DeviceId, DeviceId), usize>,
+    /// Per device: the signal behind [`Transport::network_changes`].
+    net_changes: HashMap<DeviceId, Arc<watch::Sender<u64>>>,
 }
 
 /// A simulated network. Clone handles share state.
@@ -42,8 +44,16 @@ impl MemoryNetwork {
 
     pub fn endpoint(&self, id: DeviceId) -> MemoryTransport {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.0.lock().unwrap().listeners.insert(id, tx);
+        let mut st = self.0.lock().unwrap();
+        st.listeners.insert(id, tx);
+        let net_changes = st
+            .net_changes
+            .entry(id)
+            .or_insert_with(|| Arc::new(watch::channel(0).0))
+            .clone();
+        drop(st);
         MemoryTransport {
+            net_changes,
             id,
             net: self.clone(),
             incoming: tokio::sync::Mutex::new(rx),
@@ -79,6 +89,13 @@ impl MemoryNetwork {
         st.dial_attempts.get(&(from, to)).copied().unwrap_or(0)
     }
 
+    /// Signal that `id`'s network interface addresses changed ([`Transport::network_changes`]).
+    pub fn change_interfaces(&self, id: DeviceId) {
+        if let Some(tx) = self.0.lock().unwrap().net_changes.get(&id) {
+            tx.send_modify(|n| *n += 1);
+        }
+    }
+
     /// Isolate a device from everyone (simulates going offline).
     pub fn isolate(&self, a: DeviceId, others: &[DeviceId]) {
         for o in others {
@@ -95,6 +112,7 @@ impl MemoryNetwork {
 
 pub struct MemoryTransport {
     id: DeviceId,
+    net_changes: Arc<watch::Sender<u64>>,
     net: MemoryNetwork,
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<Arc<dyn Connection>>>,
 }
@@ -201,6 +219,9 @@ impl Transport for MemoryTransport {
     }
     fn local_addrs(&self) -> Vec<SocketAddr> {
         vec![]
+    }
+    fn network_changes(&self) -> watch::Receiver<u64> {
+        self.net_changes.subscribe()
     }
     async fn close(&self) {
         let mut st = self.net.0.lock().unwrap();

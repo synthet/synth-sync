@@ -65,6 +65,15 @@ pub trait Transport: Send + Sync {
     /// Next authenticated incoming connection; `None` once the transport is closed.
     async fn accept(&self) -> Option<Arc<dyn Connection>>;
     fn local_addrs(&self) -> Vec<SocketAddr>;
+    /// Bumped whenever this device's network interface addresses change (a Wi-Fi switch, a VPN
+    /// coming up). The engine redials every peer then ([S-IX-6]). The default never changes.
+    fn network_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        static NEVER: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> =
+            std::sync::OnceLock::new();
+        NEVER
+            .get_or_init(|| tokio::sync::watch::channel(0).0)
+            .subscribe()
+    }
     async fn close(&self);
 }
 

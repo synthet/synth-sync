@@ -1709,3 +1709,58 @@ async fn a_hung_peer_costs_one_block_timeout_per_file() {
     assert_eq!(Stats::get(&b.stats().blocks_fetched), 48);
     server.abort();
 }
+
+// [S-IX-6]: a change of this device's network addresses skips the rest of the backoff and
+// dials at once, like a resume from sleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_change_skips_the_remaining_backoff() {
+    let h = Harness::new();
+    h.net.set_dial(dev(1), dev(2), DialMode::Refuse);
+    // 2 cannot dial 1, so only 1's dial can connect them.
+    h.net.set_dial(dev(2), dev(1), DialMode::Hang);
+    let cap = |c: &mut NodeConfig| c.dial_backoff_max = Duration::from_secs(30);
+    let a = h.start_with(Spec::rw(1, &[2]), cap).await;
+    let _b = h.start_with(Spec::rw(2, &[1]), cap).await;
+    // Dials at about 0, 0.05, 0.15, 0.35, 0.75, 1.55 and 3.15 s; the next one is due at 6.35 s.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    h.net.set_dial(dev(1), dev(2), DialMode::Normal);
+    let t0 = std::time::Instant::now();
+    h.net.change_interfaces(dev(1));
+    wait_until("1 connects to 2", 8, || connected(&a, 2)).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "took {:?}; without the reset the next dial is about 2.3 s away",
+        t0.elapsed()
+    );
+}
+
+/// Raw-protocol peer: accept every dial, read the Hello, then drop the connection without
+/// answering, like a peer that rejects the control handshake.
+async fn handshake_rejecter(peer: synth_transport::memory::MemoryTransport) {
+    while let Some(conn) = peer.accept().await {
+        tokio::spawn(async move {
+            if let Ok((_w, mut r)) = conn.accept_bi().await {
+                let _ = read_msg(&mut r).await;
+            }
+            conn.close();
+        });
+    }
+}
+
+// [S-IX-5]: a connection the peer accepts and then drops before the control handshake counts
+// as a failed dial, so the wait still doubles instead of resetting on every attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_handshake_still_backs_off() {
+    let h = Harness::new();
+    let rejecter = tokio::spawn(handshake_rejecter(h.net.endpoint(dev(5))));
+    let _a = h.start(Spec::rw(1, &[5])).await;
+    // Waits of 50, 100, 200, 400, 400 ... ms (cap 400 ms): about 9 dials in 3 s, against 40
+    // or more if every accepted connection reset the wait to 50 ms.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let n = h.net.dial_attempts(dev(1), dev(5));
+    assert!(
+        (3..=14).contains(&n),
+        "{n} dials from 1 to the rejecting peer in 3 s"
+    );
+    rejecter.abort();
+}

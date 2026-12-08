@@ -50,10 +50,22 @@ pub(crate) async fn wake_watch(inner: Arc<Inner>) {
     }
 }
 
+/// Redial every peer when this device's network interface addresses change ([S-IX-6]): a
+/// peer that was unreachable from the old network may be reachable from the new one, and its
+/// backoff may have grown to the cap meanwhile.
+pub(crate) async fn network_watch(inner: Arc<Inner>) {
+    let mut changes = inner.transport.network_changes();
+    while changes.changed().await.is_ok() {
+        tracing::info!("network addresses changed; dialing peers now");
+        inner.redial();
+    }
+}
+
 /// Keep one peer connected for the life of the node ([S-IX-5]). Each peer has its own task,
 /// so a dial that hangs never delays the others. After a failed dial the wait doubles up to
-/// `dial_backoff_max`. Any connection with the peer, inbound included, resets it, and so
-/// does [`Inner::redial`], which also abandons a dial in flight ([S-IX-6]).
+/// `dial_backoff_max`. Any connection with the peer whose control handshake completes,
+/// inbound included, resets it, and so does [`Inner::redial`], which also abandons a dial in
+/// flight ([S-IX-6]).
 pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
     let base = inner.cfg.dial_interval;
     let cap = inner.cfg.dial_backoff_max.max(base);
@@ -74,8 +86,10 @@ pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
                 _ = redial.changed() => None,
             };
             match attempt {
-                Some(true) => base,
-                Some(false) => {
+                // A connection counts only once its control handshake completes, which bumps
+                // the peer's connection count above; until then it backs off like a failure, so
+                // a peer that accepts and then rejects the handshake isn't redialed at full rate.
+                Some(_) => {
                     let w = delay;
                     delay = next_delay(delay, base, cap);
                     w
@@ -127,8 +141,6 @@ fn handle_conn(inner: &Arc<Inner>, conn: Arc<dyn Connection>, dialer: DeviceId) 
         conn.close();
         return;
     }
-    // [S-IX-5]: any connection with the peer resets its dial backoff.
-    inner.note_connected(&peer);
     let serial = inner.conn_serial.fetch_add(1, AtomicOrdering::Relaxed);
     {
         let mut conns = inner.conns.lock().unwrap();
@@ -252,6 +264,8 @@ async fn control(
     if version != PROTOCOL_VERSION {
         bail!("unsupported protocol version {version}");
     }
+    // [S-IX-5]: a connection whose control handshake completed resets the peer's dial backoff.
+    inner.note_connected(&peer);
     let shares: Vec<ShareId> = inner
         .shares_with(&peer)
         .into_iter()
