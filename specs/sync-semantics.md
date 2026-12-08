@@ -259,15 +259,11 @@ authorized `ReadWrite` member.
 - **[S-IX-5]** Each configured peer is dialed independently, so a dial that is slow or hangs
   never delays dials to other peers. After a failed dial, the wait before the next one doubles,
   starting at the dial interval and capped at `dial_backoff_max` (default 10 s). Any connection
-  with the peer, inbound or outbound, resets the wait to the dial interval once its control
-  handshake completes; a connection the peer accepts and then drops before the handshake counts
-  as a failed dial.
+  with the peer, inbound or outbound, resets the wait to the dial interval.
 - **[S-IX-6]** When the wall clock jumps (the device resumed from sleep, or its clock was set),
   the device's network interface addresses change (a Wi-Fi switch, a VPN coming up), or a
   redial is requested, every peer's wait resets, dials in progress are abandoned, and
-  unconnected peers are dialed at once. A jump is a once-a-second check that took more than
-  5 s longer on the wall clock than it slept, so a runtime stall that long (a debugger, a
-  starved scheduler) also counts as a wake; the cost is one early round of dials.
+  unconnected peers are dialed at once.
 
 ## 10. Ignore patterns
 
