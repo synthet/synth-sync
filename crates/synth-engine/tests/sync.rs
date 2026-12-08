@@ -1734,6 +1734,65 @@ async fn a_network_change_skips_the_remaining_backoff() {
     );
 }
 
+/// Raw-protocol peer: accept every dial, read the Hello, then drop the connection without
+/// answering, like a peer that rejects the control handshake.
+async fn handshake_rejecter(peer: synth_transport::memory::MemoryTransport) {
+    while let Some(conn) = peer.accept().await {
+        tokio::spawn(async move {
+            if let Ok((_w, mut r)) = conn.accept_bi().await {
+                let _ = read_msg(&mut r).await;
+            }
+            conn.close();
+        });
+    }
+}
+
+// [S-IX-5]: a connection the peer accepts and then drops before the control handshake counts
+// as a failed dial, so the wait still doubles instead of resetting on every attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_handshake_still_backs_off() {
+    let h = Harness::new();
+    let rejecter = tokio::spawn(handshake_rejecter(h.net.endpoint(dev(5))));
+    let _a = h.start(Spec::rw(1, &[5])).await;
+    // Waits of 50, 100, 200, 400, 400 ... ms (cap 400 ms): about 9 dials in 3 s, against 40
+    // or more if every accepted connection reset the wait to 50 ms.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let n = h.net.dial_attempts(dev(1), dev(5));
+    assert!(
+        (3..=14).contains(&n),
+        "{n} dials from 1 to the rejecting peer in 3 s"
+    );
+    rejecter.abort();
+}
+
+// [S-IX-5]: after dials backed off to a long wait, a connection that then drops is redialed
+// within the dial interval, not after the wait the failed dials had built up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_connection_is_redialed_at_once_after_a_backoff() {
+    let h = Harness::new();
+    h.net.set_dial(dev(1), dev(2), DialMode::Refuse);
+    // 2 cannot dial 1, so only 1's dial can connect them.
+    h.net.set_dial(dev(2), dev(1), DialMode::Hang);
+    let cap = |c: &mut NodeConfig| c.dial_backoff_max = Duration::from_secs(30);
+    let a = h.start_with(Spec::rw(1, &[2]), cap).await;
+    let _b = h.start_with(Spec::rw(2, &[1]), cap).await;
+    // Dials at about 0, 0.05, 0.15, 0.35, 0.75, 1.55 and 3.15 s; the next one is due at 6.35 s.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    h.net.set_dial(dev(1), dev(2), DialMode::Normal);
+    wait_until("1 connects to 2", 8, || connected(&a, 2)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.net.set_link(dev(1), dev(2), false);
+    wait_until("1 sees the connection drop", 5, || !connected(&a, 2)).await;
+    h.net.set_link(dev(1), dev(2), true);
+    let t0 = std::time::Instant::now();
+    wait_until("1 reconnects to 2", 10, || connected(&a, 2)).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "took {:?} to redial a dropped connection",
+        t0.elapsed()
+    );
+}
+
 // [S-IX-6]: after a network change the dial delay restarts at the dial interval, so a peer
 // that is still unreachable is retried several times at once rather than once per long wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
