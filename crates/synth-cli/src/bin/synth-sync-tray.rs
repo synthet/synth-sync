@@ -21,7 +21,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(windows)]
 mod win {
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
     use synth_cli::config::{DEFAULT_HOME, home_dir, load};
     use synth_cli::logfile::RotatingFile;
@@ -29,13 +29,50 @@ mod win {
     use synth_cli::{instance, logon, run};
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW,
-        PostQuitMessage, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_TIMER,
+        PostQuitMessage, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_CLOSE, WM_ENDSESSION,
+        WM_TIMER,
     };
 
     const LOG_MAX: u64 = 10 * 1024 * 1024;
+    const CLOSE_SUBCLASS: usize = 1;
+
+    /// Shuts the node down; run when the Windows session ends, since the process is ended as
+    /// soon as `WM_ENDSESSION` returns and the message loop never runs again.
+    static ON_SESSION_END: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    /// The tray icon's hidden window is the process's only top-level window, so it is what a
+    /// normal close request (`taskkill` without `/F`) and the end of the session reach. Left to
+    /// the default handling, `WM_CLOSE` destroys that window and the process keeps running.
+    unsafe extern "system" fn close_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_CLOSE => {
+                tracing::info!("close requested");
+                unsafe { PostQuitMessage(0) };
+                0
+            }
+            WM_ENDSESSION if wparam != 0 => {
+                tracing::info!("session ending");
+                if let Some(f) = ON_SESSION_END.get() {
+                    f();
+                }
+                0
+            }
+            _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -156,6 +193,13 @@ mod win {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                 });
+                let (n3, handle) = (node.clone(), runtime.handle().clone());
+                let _ = ON_SESSION_END.set(Box::new(move || {
+                    handle.block_on(async {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), n3.shutdown()).await;
+                    });
+                    tracing::info!("node shut down for session end");
+                }));
                 Some(node)
             }
             Err(e) => {
@@ -225,6 +269,9 @@ mod win {
             }
         };
         refresh(&mut level);
+        let hwnd = tray.window_handle();
+        unsafe { SetWindowSubclass(hwnd, Some(close_proc), CLOSE_SUBCLASS, 0) };
+        tracing::info!("tray ready");
         unsafe { SetTimer(std::ptr::null_mut(), 0, 3000, None) };
 
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -280,6 +327,7 @@ mod win {
                 }
             }
         }
+        unsafe { RemoveWindowSubclass(hwnd, Some(close_proc), CLOSE_SUBCLASS) };
         drop(tray);
         if let Some(n) = node {
             runtime.block_on(async {
