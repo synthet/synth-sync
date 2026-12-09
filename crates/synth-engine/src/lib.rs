@@ -182,11 +182,36 @@ pub struct PeerState {
 /// What the node knows about one peer's link; see [`PeerState`].
 #[derive(Clone, Debug, Default)]
 struct PeerLink {
-    /// A connection with the peer has completed its control handshake and not ended.
-    up: bool,
+    /// The serial of the connection whose control handshake completed, while it lasts. Kept
+    /// per connection, so a replaced or racing connection can't stand in for it.
+    up: Option<u64>,
     disconnected_at: Option<std::time::SystemTime>,
     failed_dials: u32,
     last_error: Option<(std::time::SystemTime, String)>,
+}
+
+impl PeerLink {
+    /// A connection completed its control handshake. `live` is its serial if it is still the
+    /// peer's current connection, or `None` if it has already been closed or replaced.
+    fn handshaken(&mut self, live: Option<u64>) {
+        if let Some(s) = live {
+            self.up = Some(s);
+            self.failed_dials = 0;
+        }
+    }
+
+    /// Connection `serial` ended. Recorded only if it was the handshaken one.
+    fn ended(&mut self, serial: u64, now: std::time::SystemTime) {
+        if self.up == Some(serial) {
+            self.up = None;
+            self.disconnected_at = Some(now);
+        }
+    }
+
+    /// Whether the peer's current connection (`current`, by serial) is the handshaken one.
+    fn is_connected(&self, current: Option<u64>) -> bool {
+        current.is_some() && current == self.up
+    }
 }
 
 /// A running node. Cheap to clone.
@@ -243,22 +268,30 @@ impl Inner {
             .unwrap_or(0)
     }
 
-    fn note_connected(&self, peer: &DeviceId) {
-        *self.conn_gen.lock().unwrap().entry(*peer).or_default() += 1;
+    fn note_connected(&self, conn: &Arc<dyn Connection>) {
+        let peer = conn.remote_id();
+        *self.conn_gen.lock().unwrap().entry(peer).or_default() += 1;
+        // Lock order: `links`, then `conns` (as in `peer_states`). Holding `links` here means a
+        // close task that removed `conn` first is seen, and one that removes it later finds
+        // the link up when it calls `note_disconnected`.
         let mut links = self.links.lock().unwrap();
-        let l = links.entry(*peer).or_default();
-        l.up = true;
-        l.failed_dials = 0;
+        let live = self
+            .conns
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .filter(|h| Arc::ptr_eq(&h.conn, conn))
+            .map(|h| h.serial);
+        links.entry(peer).or_default().handshaken(live);
     }
 
-    /// The connection with `peer` ended. Recorded only if it had completed its handshake.
-    fn note_disconnected(&self, peer: &DeviceId) {
+    /// Connection `serial` with `peer` ended. Recorded only if it had completed its handshake.
+    fn note_disconnected(&self, peer: &DeviceId, serial: u64) {
         let mut links = self.links.lock().unwrap();
-        let l = links.entry(*peer).or_default();
-        if l.up {
-            l.up = false;
-            l.disconnected_at = Some(std::time::SystemTime::now());
-        }
+        links
+            .entry(*peer)
+            .or_default()
+            .ended(serial, std::time::SystemTime::now());
     }
 
     fn note_dial_failed(&self, peer: &DeviceId, why: &str) {
@@ -479,7 +512,7 @@ impl Node {
                     id: p.id,
                     connected: conns
                         .get(&p.id)
-                        .filter(|_| l.up)
+                        .filter(|h| l.is_connected(Some(h.serial)))
                         .map(|h| h.conn.path_kind()),
                     disconnected_at: l.disconnected_at,
                     failed_dials: l.failed_dials,
@@ -526,5 +559,55 @@ impl Node {
         // task that is mid-poll can still start one: wait for those and refuse new ones, so
         // nothing writes to a share after shutdown returns.
         self.0.block_writes.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeerLink;
+    use std::time::{Duration, SystemTime};
+
+    /// [af-t5oep] The link follows the connection whose handshake completed, not the peer.
+    #[test]
+    fn a_peer_link_follows_the_handshaken_connection() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+
+        // Replacement: connection 2 replaces handshaken connection 1 before its own handshake.
+        let mut l = PeerLink::default();
+        l.handshaken(Some(1));
+        assert!(l.is_connected(Some(1)));
+        assert!(
+            !l.is_connected(Some(2)),
+            "2 has not completed its handshake"
+        );
+        l.ended(1, t);
+        assert_eq!(l.disconnected_at, Some(t), "the end of 1 is recorded");
+        l.handshaken(Some(2));
+        assert!(l.is_connected(Some(2)));
+
+        // Race: connection 3 closed before its handshake was noted, so it was never up.
+        let mut l = PeerLink::default();
+        l.handshaken(None);
+        assert!(!l.is_connected(None));
+        l.ended(3, t);
+        assert_eq!(l.disconnected_at, None, "a connection that never came up");
+
+        // A replaced connection that ends after its successor came up changes nothing.
+        let mut l = PeerLink::default();
+        l.handshaken(Some(1));
+        l.handshaken(Some(2));
+        l.ended(1, t);
+        assert_eq!(l.disconnected_at, None);
+        assert!(l.is_connected(Some(2)));
+
+        // A handshake resets the dial streak only for a live connection.
+        let mut l = PeerLink {
+            failed_dials: 5,
+            ..Default::default()
+        };
+        l.handshaken(None);
+        assert_eq!(l.failed_dials, 5);
+        l.handshaken(Some(4));
+        assert_eq!(l.failed_dials, 0);
     }
 }
