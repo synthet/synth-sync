@@ -1,6 +1,8 @@
 //! What the tray shows: a level (icon colour), a tooltip and menu lines, derived from a status
 //! snapshot. Pure, so it is unit-tested without a desktop.
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+use synth_engine::PeerState;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShareSnapshot {
@@ -17,8 +19,74 @@ pub struct Snapshot {
     pub peers_connected: usize,
     pub peers_configured: usize,
     pub shares: Vec<ShareSnapshot>,
+    /// Configured peers unconnected for longer than the tray's threshold; see [`peers_down`].
+    pub peers_down: Vec<PeerDown>,
     /// The node could not start (bad config, key, port in use).
     pub error: Option<String>,
+}
+
+/// A configured peer that has been unconnected for a while.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerDown {
+    /// The first 8 hex digits of its device id.
+    pub id: String,
+    pub down_for: Duration,
+    /// The last failed dial's reason.
+    pub last_error: Option<String>,
+}
+
+impl PeerDown {
+    /// One menu line: short id, how long, and the last dial error.
+    pub fn line(&self) -> String {
+        let why = self
+            .last_error
+            .as_deref()
+            .unwrap_or("no failed dial yet")
+            .replace(['\r', '\n'], " ");
+        truncate(
+            &format!(
+                "Peer {} down {}: {why}",
+                self.id,
+                human_duration(self.down_for)
+            ),
+            MENU_MAX,
+        )
+    }
+}
+
+/// The peers from `states` that have been unconnected for longer than `threshold` at `now`.
+/// A peer counts as unconnected since its last connection ended, or since `started` (when the
+/// node started) if it has not connected since.
+pub fn peers_down(
+    states: &[PeerState],
+    started: SystemTime,
+    now: SystemTime,
+    threshold: Duration,
+) -> Vec<PeerDown> {
+    states
+        .iter()
+        .filter(|s| s.connected.is_none())
+        .filter_map(|s| {
+            let since = s.disconnected_at.map_or(started, |t| t.max(started));
+            let down_for = now.duration_since(since).unwrap_or_default();
+            (down_for > threshold).then(|| PeerDown {
+                id: s.id.to_string()[..8].to_string(),
+                down_for,
+                last_error: s.last_error.as_ref().map(|(_, e)| e.clone()),
+            })
+        })
+        .collect()
+}
+
+/// "45 s", "12 min", "3 h 5 min", "2 d 4 h".
+fn human_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        3600..86400 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        _ => format!("{} d {} h", s / 86400, s % 86400 / 3600),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +178,11 @@ impl Snapshot {
                 format!("Not syncing {}", bad.join(", "))
             }
         }
+    }
+
+    /// One menu line per peer in [`Snapshot::peers_down`].
+    pub fn peer_lines(&self) -> Vec<String> {
+        self.peers_down.iter().map(PeerDown::line).collect()
     }
 
     /// The status line for the menu, short enough to keep the menu narrow.
@@ -250,8 +323,113 @@ mod tests {
             peers_connected: peers,
             peers_configured: 2,
             shares,
+            peers_down: vec![],
             error: None,
         }
+    }
+
+    fn dev(n: u8) -> synth_core::DeviceId {
+        synth_core::DeviceId([n; 32])
+    }
+
+    fn state(n: u8) -> PeerState {
+        PeerState {
+            id: dev(n),
+            connected: None,
+            disconnected_at: None,
+            failed_dials: 0,
+            last_error: None,
+        }
+    }
+
+    /// [af-0i7s6] AC-3: a line only for peers unconnected for longer than the threshold.
+    #[test]
+    fn tray_state_lists_peers_down_longer_than_the_threshold() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let min = |m: u64| t0 + Duration::from_secs(60 * m);
+        let threshold = Duration::from_secs(4);
+
+        let up = PeerState {
+            connected: Some("direct".into()),
+            ..state(1)
+        };
+        let dropped = PeerState {
+            disconnected_at: Some(min(10)),
+            failed_dials: 30,
+            last_error: Some((min(72), "connect: timed out".into())),
+            ..state(0x3b)
+        };
+        let never = PeerState {
+            last_error: Some((min(1), "connect: no route".into())),
+            ..state(2)
+        };
+        let just_dropped = PeerState {
+            disconnected_at: Some(min(73) - Duration::from_secs(3)),
+            ..state(4)
+        };
+        let all = [up, dropped, never, just_dropped];
+
+        let down = peers_down(&all, t0, min(73), threshold);
+        assert_eq!(
+            down,
+            vec![
+                PeerDown {
+                    id: "3b3b3b3b".into(),
+                    down_for: Duration::from_secs(63 * 60),
+                    last_error: Some("connect: timed out".into()),
+                },
+                PeerDown {
+                    id: "02020202".into(),
+                    down_for: Duration::from_secs(73 * 60),
+                    last_error: Some("connect: no route".into()),
+                },
+            ],
+            "connected and just-dropped peers get no line"
+        );
+        let s = Snapshot {
+            peers_down: down,
+            ..snap(1, vec![share("Docs")])
+        };
+        assert_eq!(
+            s.peer_lines(),
+            vec![
+                "Peer 3b3b3b3b down 1 h 3 min: connect: timed out",
+                "Peer 02020202 down 1 h 13 min: connect: no route",
+            ]
+        );
+
+        // Right after start, a peer that has not connected yet gets no line.
+        assert!(peers_down(&[state(2)], t0, t0 + threshold, threshold).is_empty());
+        // A connection that ended before this node started counts from the start.
+        let old = PeerState {
+            disconnected_at: Some(t0 - Duration::from_secs(3600)),
+            ..state(2)
+        };
+        assert_eq!(
+            peers_down(&[old], t0, min(2), threshold)[0].down_for,
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn tray_state_peer_lines_are_cut_and_single_line() {
+        let p = PeerDown {
+            id: "3bdba53a".into(),
+            down_for: Duration::from_secs(2 * 86400 + 5 * 3600),
+            last_error: Some(format!("first\nsecond {}", "x".repeat(200))),
+        };
+        let l = p.line();
+        assert_eq!(l.chars().count(), MENU_MAX);
+        assert!(
+            l.starts_with("Peer 3bdba53a down 2 d 5 h: first second x"),
+            "{l}"
+        );
+        let none = PeerDown {
+            last_error: None,
+            down_for: Duration::from_secs(45),
+            ..p
+        };
+        assert_eq!(none.line(), "Peer 3bdba53a down 45 s: no failed dial yet");
     }
 
     #[test]
