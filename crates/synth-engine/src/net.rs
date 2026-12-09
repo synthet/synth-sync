@@ -152,7 +152,10 @@ async fn dial_once(inner: &Arc<Inner>, peer: &PeerAddr) -> Dialed {
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, inner.transport.connect(peer)).await {
         Ok(Ok(conn)) => {
             if conn.remote_id() != peer.id {
+                // Logged at WARN every time, not only as the first failure of a streak: it
+                // means the address answers as a different device.
                 let e = format!("dialed {} but authenticated {}", peer.id, conn.remote_id());
+                tracing::warn!(peer = %peer.id, "{e}");
                 conn.close();
                 return Dialed::Failed(e);
             }
