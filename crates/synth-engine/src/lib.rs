@@ -185,6 +185,9 @@ struct PeerLink {
     /// The serial of the connection whose control handshake completed, while it lasts. Kept
     /// per connection, so a replaced or racing connection can't stand in for it.
     up: Option<u64>,
+    /// A handshaken connection that a newer one displaced before it ended; its end is still
+    /// recorded.
+    replaced: Option<u64>,
     disconnected_at: Option<std::time::SystemTime>,
     failed_dials: u32,
     last_error: Option<(std::time::SystemTime, String)>,
@@ -194,9 +197,14 @@ impl PeerLink {
     /// A connection completed its control handshake. `live` is its serial if it is still the
     /// peer's current connection, or `None` if it has already been closed or replaced.
     fn handshaken(&mut self, live: Option<u64>) {
+        // The handshake completed, so the dial streak ends either way (as `conn_gen` and the
+        // dial task's `DialStreak` see it).
+        self.failed_dials = 0;
         if let Some(s) = live {
+            if let Some(old) = self.up.filter(|&old| old != s) {
+                self.replaced = Some(old);
+            }
             self.up = Some(s);
-            self.failed_dials = 0;
         }
     }
 
@@ -204,6 +212,9 @@ impl PeerLink {
     fn ended(&mut self, serial: u64, now: std::time::SystemTime) {
         if self.up == Some(serial) {
             self.up = None;
+            self.disconnected_at = Some(now);
+        } else if self.replaced == Some(serial) {
+            self.replaced = None;
             self.disconnected_at = Some(now);
         }
     }
@@ -592,22 +603,28 @@ mod tests {
         l.ended(3, t);
         assert_eq!(l.disconnected_at, None, "a connection that never came up");
 
-        // A replaced connection that ends after its successor came up changes nothing.
+        // A replaced connection that ends after its successor came up: its end is still
+        // recorded, and the successor stays connected.
         let mut l = PeerLink::default();
         l.handshaken(Some(1));
         l.handshaken(Some(2));
         l.ended(1, t);
-        assert_eq!(l.disconnected_at, None);
+        assert_eq!(l.disconnected_at, Some(t), "the end of 1 is recorded");
         assert!(l.is_connected(Some(2)));
+        l.ended(1, t + Duration::from_secs(1));
+        assert_eq!(l.disconnected_at, Some(t), "recorded once");
+        l.ended(2, t + Duration::from_secs(2));
+        assert_eq!(l.disconnected_at, Some(t + Duration::from_secs(2)));
+        assert!(!l.is_connected(Some(2)));
 
-        // A handshake resets the dial streak only for a live connection.
+        // A completed handshake ends the dial streak, as the dial task's own count does, even if
+        // the connection closed before it was noted.
         let mut l = PeerLink {
             failed_dials: 5,
             ..Default::default()
         };
         l.handshaken(None);
-        assert_eq!(l.failed_dials, 5);
-        l.handshaken(Some(4));
         assert_eq!(l.failed_dials, 0);
+        assert!(!l.is_connected(None));
     }
 }
