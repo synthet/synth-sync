@@ -25,6 +25,40 @@ pub struct IrohOptions {
 pub const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
 /// A connection silent this long is considered dead.
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+/// Failed incoming handshakes reach INFO at most this often.
+const HANDSHAKE_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Lets a log line through at most once per interval, counting the ones it holds back, so a
+/// repeated failure stays visible at INFO without flooding the log.
+struct Throttle {
+    every: std::time::Duration,
+    state: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+}
+
+impl Throttle {
+    fn new(every: std::time::Duration) -> Self {
+        Throttle {
+            every,
+            state: std::sync::Mutex::new((None, 0)),
+        }
+    }
+
+    /// Whether a line may be logged at `now`: `Some(n)` with the number held back since the
+    /// last one, or `None` (counted) when the last one was less than an interval ago.
+    fn allow(&self, now: std::time::Instant) -> Option<u64> {
+        let mut s = self.state.lock().unwrap();
+        match s.0 {
+            Some(last) if now.saturating_duration_since(last) < self.every => {
+                s.1 += 1;
+                None
+            }
+            _ => {
+                s.0 = Some(now);
+                Some(std::mem::take(&mut s.1))
+            }
+        }
+    }
+}
 
 pub fn generate_secret() -> [u8; 32] {
     rand::random()
@@ -132,9 +166,11 @@ impl IrohTransport {
         let ep = b.bind().await.map_err(|e| anyhow!("bind endpoint: {e}"))?;
         let (tx, rx) = mpsc::channel(64);
         let ep2 = ep.clone();
+        let failed = Arc::new(Throttle::new(HANDSHAKE_REPORT_EVERY));
         let accept_task = tokio::spawn(async move {
             while let Some(incoming) = ep2.accept().await {
                 let tx = tx.clone();
+                let failed = failed.clone();
                 // Handshakes run concurrently so a slow peer cannot stall others.
                 tokio::spawn(async move {
                     match incoming.await {
@@ -142,7 +178,13 @@ impl IrohTransport {
                             let c: Arc<dyn Connection> = Arc::new(IrohConn(conn));
                             let _ = tx.send(c).await;
                         }
-                        Err(e) => tracing::debug!("incoming handshake failed: {e}"),
+                        Err(e) => match failed.allow(std::time::Instant::now()) {
+                            Some(0) => tracing::info!("incoming handshake failed: {e}"),
+                            Some(n) => tracing::info!(
+                                "incoming handshake failed: {e} ({n} more since the last report)"
+                            ),
+                            None => tracing::debug!("incoming handshake failed: {e}"),
+                        },
                     }
                 });
             }
@@ -294,5 +336,23 @@ mod interface_tests {
     #[test]
     fn a_snapshot_of_this_machine_is_stable() {
         assert_eq!(interface_snapshot(), interface_snapshot());
+    }
+    /// [af-cgyql] A failed incoming handshake is reported at most once a minute, with a count
+    /// of the ones held back since the last report.
+    #[test]
+    fn the_throttle_reports_once_per_interval_and_counts_the_rest() {
+        let t = Throttle::new(std::time::Duration::from_secs(60));
+        let t0 = std::time::Instant::now();
+        let at = |s| t0 + std::time::Duration::from_secs(s);
+        assert_eq!(t.allow(at(0)), Some(0), "the first one is reported");
+        assert_eq!(t.allow(at(1)), None);
+        assert_eq!(t.allow(at(59)), None);
+        assert_eq!(
+            t.allow(at(60)),
+            Some(2),
+            "a minute later, with the 2 held back"
+        );
+        assert_eq!(t.allow(at(61)), None);
+        assert_eq!(t.allow(at(200)), Some(1));
     }
 }

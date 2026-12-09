@@ -72,11 +72,15 @@ pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
     let mut delay = base;
     let mut redial = inner.redial.subscribe();
     let mut seen = inner.conn_gen(&peer.id);
+    let mut streak = DialStreak::default();
     loop {
         let conns = inner.conn_gen(&peer.id);
         if conns != seen {
             seen = conns;
             delay = base;
+            if let Some(n) = streak.connected() {
+                tracing::info!(peer = %peer.id, "connected after {n} failed dial(s)");
+            }
         }
         let wait = if inner.shares_with(&peer.id).is_empty() || inner.conn_to(&peer.id).is_some() {
             base
@@ -90,7 +94,19 @@ pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
                 // the peer's connection count and ends the wait below; until then it backs off
                 // like a failure, so a peer that accepts and then rejects the handshake isn't
                 // redialed at full rate.
-                Some(()) => {
+                Some(outcome) => {
+                    if let Dialed::Failed(e) = outcome {
+                        // Only the first failure of a streak reaches INFO: a peer that stays
+                        // unreachable would otherwise log a line every dial interval.
+                        if streak.failed() {
+                            tracing::info!(
+                                peer = %peer.id,
+                                "dial failed: {e}; until a connection succeeds, further failures are logged at debug level"
+                            );
+                        } else {
+                            tracing::debug!(peer = %peer.id, "dial failed: {e}");
+                        }
+                    }
                     let w = delay;
                     delay = next_delay(delay, base, cap);
                     w
@@ -122,24 +138,55 @@ pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
     }
 }
 
-/// One dial. A connection it produces resets the backoff only once its control handshake
-/// completes ([S-IX-5]), so the caller learns nothing from the outcome.
-async fn dial_once(inner: &Arc<Inner>, peer: &PeerAddr) {
+/// What one dial did.
+enum Dialed {
+    /// It produced a connection. That resets the backoff only once its control handshake
+    /// completes ([S-IX-5]).
+    Connection,
+    /// No connection, for the reason given.
+    Failed(String),
+}
+
+/// One dial.
+async fn dial_once(inner: &Arc<Inner>, peer: &PeerAddr) -> Dialed {
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, inner.transport.connect(peer)).await {
         Ok(Ok(conn)) => {
             if conn.remote_id() != peer.id {
-                tracing::warn!("dialed {} but authenticated {}", peer.id, conn.remote_id());
+                // Logged at WARN every time, not only as the first failure of a streak: it
+                // means the address answers as a different device.
+                let e = format!("dialed {} but authenticated {}", peer.id, conn.remote_id());
+                tracing::warn!(peer = %peer.id, "{e}");
                 conn.close();
-                return;
+                return Dialed::Failed(e);
             }
             handle_conn(inner, conn, inner.me);
+            Dialed::Connection
         }
-        Ok(Err(e)) => {
-            tracing::debug!(peer = %peer.id, "dial failed: {e:#}");
-        }
-        Err(_) => {
-            tracing::debug!(peer = %peer.id, "dial timed out");
-        }
+        Ok(Err(e)) => Dialed::Failed(format!("{e:#}")),
+        Err(_) => Dialed::Failed(format!("timed out after {HANDSHAKE_TIMEOUT:?}")),
+    }
+}
+
+/// Failed dials to one peer since a connection with it last completed its handshake. Keeps
+/// an unreachable peer visible at INFO without a line every dial interval: the first failure
+/// of a streak is reported, and so is the connection that ends it.
+#[derive(Default)]
+pub(crate) struct DialStreak {
+    failures: u32,
+}
+
+impl DialStreak {
+    /// Count a failed dial. True for the first failure of a streak, the one to report.
+    pub(crate) fn failed(&mut self) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        self.failures == 1
+    }
+
+    /// A connection with the peer completed its handshake: end the streak. Returns how many
+    /// failed dials it ended, if any.
+    pub(crate) fn connected(&mut self) -> Option<u32> {
+        let n = std::mem::take(&mut self.failures);
+        (n > 0).then_some(n)
     }
 }
 
@@ -435,6 +482,23 @@ pub(crate) async fn request_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [af-cgyql] Only the first failure of a streak is reported, the connection that ends
+    /// the streak says how many failures it ended, and the next failure starts a new streak.
+    #[test]
+    fn a_dial_streak_reports_its_first_failure_and_its_end() {
+        let mut s = DialStreak::default();
+        assert_eq!(s.connected(), None, "no streak, nothing to report");
+        assert!(s.failed(), "the first failure is reported");
+        assert!(!s.failed());
+        assert!(!s.failed());
+        assert_eq!(s.connected(), Some(3));
+        assert_eq!(s.connected(), None, "a streak is reported once");
+        assert!(
+            s.failed(),
+            "a failure after a connection starts a new streak"
+        );
+    }
 
     // [S-IX-5]
     #[test]
