@@ -1837,3 +1837,40 @@ async fn a_network_change_resets_the_dial_delay() {
         "only {after} dials in the second after the change"
     );
 }
+
+/// [af-r0d9z] AC-1, AC-2: a configured peer's link state before it can be reached, while it
+/// is connected, and after it goes away.
+#[tokio::test]
+async fn peer_states_report_failed_dials_the_connection_and_its_end() {
+    let h = Harness::new();
+    let a = h.start(Spec::rw(1, &[2])).await;
+    // Node 2 has no endpoint yet, so every dial to it fails.
+    wait_until("A records failed dials", 10, || {
+        a.peer_states()[0].failed_dials >= 2
+    })
+    .await;
+    let s = a.peer_states().remove(0);
+    assert_eq!(s.id, dev(2));
+    assert_eq!(s.connected, None);
+    assert_eq!(s.disconnected_at, None, "never connected");
+    let (when, why) = s.last_error.expect("the last dial error");
+    assert!(why.contains("no such peer"), "{why}");
+    assert!(when <= std::time::SystemTime::now());
+
+    let b = h.start(Spec::rw(2, &[1])).await;
+    wait_until("A reports B connected", 10, || {
+        a.peer_states()[0].connected.is_some()
+    })
+    .await;
+    let s = a.peer_states().remove(0);
+    assert_eq!(s.failed_dials, 0, "a completed handshake ends the streak");
+    assert_eq!(s.disconnected_at, None);
+    assert!(s.last_error.is_some(), "the last error stays for reference");
+
+    b.shutdown().await;
+    wait_until("A reports B gone", 10, || {
+        a.peer_states()[0].connected.is_none()
+    })
+    .await;
+    assert!(a.peer_states()[0].disconnected_at.is_some());
+}
