@@ -19,7 +19,26 @@ fn dev(n: u8) -> DeviceId {
 
 struct Harness {
     net: MemoryNetwork,
-    dir: tempfile::TempDir,
+    /// `None` only once `Drop` has handed it to [`DEFERRED`].
+    dir: Option<tempfile::TempDir>,
+}
+
+thread_local! {
+    /// Fixture directories whose nodes may still hold files open (the index database, a file
+    /// being installed). A node's tasks keep running until `#[tokio::test]` shuts its runtime
+    /// down, after the test body and so after `Harness` drops. Deleting the directory then fails
+    /// on Windows, and `TempDir` ignores the error. These are dropped when the test's thread
+    /// exits, after the runtime and every node task are gone.
+    static DEFERRED: std::cell::RefCell<Vec<tempfile::TempDir>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            DEFERRED.with(|d| d.borrow_mut().push(dir));
+        }
+    }
 }
 
 struct Spec {
@@ -51,16 +70,20 @@ impl Harness {
             .try_init();
         Harness {
             net: MemoryNetwork::new(),
-            dir: tempfile::tempdir().unwrap(),
+            dir: Some(tempfile::tempdir().unwrap()),
         }
     }
 
+    fn base(&self) -> &Path {
+        self.dir.as_ref().expect("fixture directory").path()
+    }
+
     fn root(&self, n: u8) -> PathBuf {
-        self.dir.path().join(format!("node{n}")).join("share")
+        self.base().join(format!("node{n}")).join("share")
     }
 
     fn config(&self, s: &Spec) -> NodeConfig {
-        let base = self.dir.path().join(format!("node{}", s.n));
+        let base = self.base().join(format!("node{}", s.n));
         NodeConfig {
             name: format!("node{}", s.n),
             db_path: base.join("index.db"),
