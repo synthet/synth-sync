@@ -147,6 +147,8 @@ pub(crate) struct Inner {
     /// How many connections each peer has had, so a dial task sees one that came and went
     /// while it waited ([S-IX-5]).
     conn_gen: Mutex<HashMap<DeviceId, u64>>,
+    /// Each peer's link for [`Node::peer_states`].
+    links: Mutex<HashMap<DeviceId, PeerLink>>,
     /// Bumped to make every dial task drop its backoff and dial now ([S-IX-6]).
     redial: watch::Sender<u64>,
     seq_tx: watch::Sender<i64>,
@@ -161,6 +163,30 @@ pub(crate) struct Inner {
     /// When recent deletions were applied per share ([S-TB-6] window).
     recent_deletes: Mutex<HashMap<ShareId, std::collections::VecDeque<std::time::Instant>>>,
     pub stats: Stats,
+}
+
+/// One configured peer's link, as [`Node::peer_states`] reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerState {
+    pub id: DeviceId,
+    /// The path of the connection, once its control handshake has completed.
+    pub connected: Option<String>,
+    /// When the last connection that completed its handshake ended.
+    pub disconnected_at: Option<std::time::SystemTime>,
+    /// Failed dials since a connection last completed its handshake.
+    pub failed_dials: u32,
+    /// The last failed dial: when, and why. Kept after a reconnect, for reference.
+    pub last_error: Option<(std::time::SystemTime, String)>,
+}
+
+/// What the node knows about one peer's link; see [`PeerState`].
+#[derive(Clone, Debug, Default)]
+struct PeerLink {
+    /// A connection with the peer has completed its control handshake and not ended.
+    up: bool,
+    disconnected_at: Option<std::time::SystemTime>,
+    failed_dials: u32,
+    last_error: Option<(std::time::SystemTime, String)>,
 }
 
 /// A running node. Cheap to clone.
@@ -219,6 +245,27 @@ impl Inner {
 
     fn note_connected(&self, peer: &DeviceId) {
         *self.conn_gen.lock().unwrap().entry(*peer).or_default() += 1;
+        let mut links = self.links.lock().unwrap();
+        let l = links.entry(*peer).or_default();
+        l.up = true;
+        l.failed_dials = 0;
+    }
+
+    /// The connection with `peer` ended. Recorded only if it had completed its handshake.
+    fn note_disconnected(&self, peer: &DeviceId) {
+        let mut links = self.links.lock().unwrap();
+        let l = links.entry(*peer).or_default();
+        if l.up {
+            l.up = false;
+            l.disconnected_at = Some(std::time::SystemTime::now());
+        }
+    }
+
+    fn note_dial_failed(&self, peer: &DeviceId, why: &str) {
+        let mut links = self.links.lock().unwrap();
+        let l = links.entry(*peer).or_default();
+        l.failed_dials = l.failed_dials.saturating_add(1);
+        l.last_error = Some((std::time::SystemTime::now(), why.to_string()));
     }
 
     fn redial(&self) {
@@ -311,6 +358,7 @@ impl Node {
             conns: Mutex::new(HashMap::new()),
             conn_serial: AtomicU64::new(0),
             conn_gen: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
             redial: watch::channel(0).0,
             seq_tx: watch::channel(seq).0,
             pull_notify: Notify::new(),
@@ -414,6 +462,34 @@ impl Node {
     /// resumed from sleep or its network changed ([S-IX-6]).
     pub fn redial_now(&self) {
         self.0.redial();
+    }
+
+    /// The link to each configured peer, sorted by device id.
+    pub fn peer_states(&self) -> Vec<PeerState> {
+        let links = self.0.links.lock().unwrap();
+        let conns = self.0.conns.lock().unwrap();
+        let mut v: Vec<PeerState> = self
+            .0
+            .cfg
+            .peers
+            .iter()
+            .map(|p| {
+                let l = links.get(&p.id).cloned().unwrap_or_default();
+                PeerState {
+                    id: p.id,
+                    connected: conns
+                        .get(&p.id)
+                        .filter(|_| l.up)
+                        .map(|h| h.conn.path_kind()),
+                    disconnected_at: l.disconnected_at,
+                    failed_dials: l.failed_dials,
+                    last_error: l.last_error,
+                }
+            })
+            .collect();
+        v.sort_by_key(|s| s.id);
+        v.dedup_by_key(|s| s.id);
+        v
     }
 
     pub fn connected_peers(&self) -> Vec<(DeviceId, String)> {

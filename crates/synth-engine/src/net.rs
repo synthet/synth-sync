@@ -96,6 +96,7 @@ pub(crate) async fn dial_peer(inner: Arc<Inner>, peer: PeerAddr) {
                 // redialed at full rate.
                 Some(outcome) => {
                     if let Dialed::Failed(e) = outcome {
+                        inner.note_dial_failed(&peer.id, &e);
                         // Only the first failure of a streak reaches INFO: a peer that stays
                         // unreachable would otherwise log a line every dial interval.
                         if streak.failed() {
@@ -228,6 +229,8 @@ fn handle_conn(inner: &Arc<Inner>, conn: Arc<dyn Connection>, dialer: DeviceId) 
         let mut conns = i.conns.lock().unwrap();
         if conns.get(&peer).map(|h| h.serial) == Some(serial) {
             conns.remove(&peer);
+            drop(conns);
+            i.note_disconnected(&peer);
             tracing::info!(%peer, "disconnected");
         }
     });
