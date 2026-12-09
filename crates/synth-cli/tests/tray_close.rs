@@ -34,8 +34,9 @@ impl Drop for Reap {
     }
 }
 
-#[test]
-fn the_tray_quits_cleanly_on_a_normal_close_request() {
+/// Starts the tray on a fresh home (with `env`), sends it a normal close request and checks
+/// that it exits cleanly within 10 s.
+fn close_cleanly(env: &[(&str, &str)]) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let init = Command::new(CLI)
@@ -46,7 +47,14 @@ fn the_tray_quits_cleanly_on_a_normal_close_request() {
         .unwrap();
     assert!(init.status.success(), "{init:?}");
 
-    let mut tray = Reap(Command::new(TRAY).arg("--home").arg(&home).spawn().unwrap());
+    let mut tray = Reap(
+        Command::new(TRAY)
+            .arg("--home")
+            .arg(&home)
+            .envs(env.iter().copied())
+            .spawn()
+            .unwrap(),
+    );
     assert!(
         within(30, || log(&home).contains("tray ready")),
         "tray did not start: {}",
@@ -61,8 +69,22 @@ fn the_tray_quits_cleanly_on_a_normal_close_request() {
 
     assert!(
         within(10, || tray.0.try_wait().unwrap().is_some()),
-        "tray still running 10 s after a normal close request"
+        "tray still running 10 s after a normal close request: {}",
+        log(&home)
     );
     assert!(tray.0.try_wait().unwrap().unwrap().success());
     assert!(log(&home).contains("tray quit"), "{}", log(&home));
+}
+
+#[test]
+fn the_tray_quits_cleanly_on_a_normal_close_request() {
+    close_cleanly(&[]);
+}
+
+/// [af-imqfv] A background task that never finishes doesn't hold the exit up: the runtime gets a
+/// bounded shutdown. The stall hook exists only in debug builds.
+#[cfg(debug_assertions)]
+#[test]
+fn the_tray_exit_is_bounded_when_background_work_is_stuck() {
+    close_cleanly(&[("SYNTH_TRAY_TEST_STALL_EXIT", "1")]);
 }
