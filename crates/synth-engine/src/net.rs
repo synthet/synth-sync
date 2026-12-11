@@ -227,10 +227,14 @@ fn handle_conn(inner: &Arc<Inner>, conn: Arc<dyn Connection>, dialer: DeviceId) 
     inner.spawn(async move {
         c.closed().await;
         let mut conns = i.conns.lock().unwrap();
-        if conns.get(&peer).map(|h| h.serial) == Some(serial) {
+        let current = conns.get(&peer).map(|h| h.serial) == Some(serial);
+        if current {
             conns.remove(&peer);
-            drop(conns);
-            i.note_disconnected(&peer);
+        }
+        drop(conns);
+        // Also for a replaced connection: its end is recorded if it was the handshaken one.
+        i.note_disconnected(&peer, serial);
+        if current {
             tracing::info!(%peer, "disconnected");
         }
     });
@@ -326,7 +330,7 @@ async fn control(
         bail!("unsupported protocol version {version}");
     }
     // [S-IX-5]: a connection whose control handshake completed resets the peer's dial backoff.
-    inner.note_connected(&peer);
+    inner.note_connected(&conn);
     let shares: Vec<ShareId> = inner
         .shares_with(&peer)
         .into_iter()
