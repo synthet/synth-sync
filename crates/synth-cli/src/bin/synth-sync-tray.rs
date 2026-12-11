@@ -170,6 +170,11 @@ mod win {
         let log = init_log(home);
         let config = load(home)?;
         let runtime = tokio::runtime::Runtime::new()?;
+        // Test hook (debug builds only): blocking work that outlives any exit request.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYNTH_TRAY_TEST_STALL_EXIT").is_some() {
+            runtime.spawn_blocking(|| std::thread::sleep(Duration::from_secs(120)));
+        }
         let state = Arc::new(Mutex::new(Snapshot {
             peers_configured: config.peers.len(),
             ..Default::default()
@@ -288,8 +293,15 @@ mod win {
         };
         refresh(&mut level, &mut peer_items);
         let hwnd = tray.window_handle();
-        unsafe { SetWindowSubclass(hwnd, Some(close_proc), CLOSE_SUBCLASS, 0) };
-        tracing::info!("tray ready");
+        if unsafe { SetWindowSubclass(hwnd, Some(close_proc), CLOSE_SUBCLASS, 0) } == 0 {
+            // Quit still works from the menu; a close request or logoff would not stop the tray.
+            tracing::error!(
+                "could not install the close handler: {}",
+                std::io::Error::last_os_error()
+            );
+        } else {
+            tracing::info!("tray ready");
+        }
         unsafe { SetTimer(std::ptr::null_mut(), 0, 3000, None) };
 
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -352,6 +364,8 @@ mod win {
                 let _ = tokio::time::timeout(Duration::from_secs(5), n.shutdown()).await;
             });
         }
+        // Blocking work still in flight (a snapshot, a block write) must not hold the exit up.
+        runtime.shutdown_timeout(Duration::from_secs(2));
         tracing::info!("tray quit");
         Ok(())
     }
