@@ -414,7 +414,9 @@ async fn daemon(home: &Path, status_every: u64) -> Result<()> {
             home.display()
         );
     };
-    let run::Running { node, config: c } = run::start(home).await?;
+    let run::Running {
+        node, config: c, ..
+    } = run::start(home).await?;
     let mut tick = tokio::time::interval(Duration::from_secs(status_every.max(1)));
     loop {
         tokio::select! {

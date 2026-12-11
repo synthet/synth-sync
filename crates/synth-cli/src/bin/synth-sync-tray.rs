@@ -177,14 +177,14 @@ mod win {
         // Start the node. A failure keeps the tray up, red, with the reason in the menu.
         let node = match runtime.block_on(run::start(home)) {
             Ok(r) => {
-                let (node, cfg) = (r.node, r.config);
+                let (node, cfg, started) = (r.node, r.config, r.started);
                 let (n2, st) = (node.clone(), state.clone());
                 runtime.spawn(async move {
                     loop {
                         let s = tokio::task::spawn_blocking({
                             let n = n2.clone();
                             let c = cfg.clone();
-                            move || run::snapshot(&n, &c)
+                            move || run::snapshot(&n, &c, started)
                         })
                         .await;
                         if let Ok(s) = s {
@@ -249,15 +249,33 @@ mod win {
         menu.append(&quit)?;
 
         let mut level = state.lock().unwrap().level();
+        // One line per peer that is down, right under the status line ([af-0i7s6]).
+        let menu_handle = menu.clone();
+        let mut peer_items: Vec<MenuItem> = Vec::new();
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Synth Sync")
             .with_icon(icon(level))
             .build()?;
 
-        let refresh = |level: &mut Level| {
+        let refresh = |level: &mut Level, peer_items: &mut Vec<MenuItem>| {
             let s = state.lock().unwrap().clone();
             status.set_text(s.menu_status());
+            let lines = s.peer_lines();
+            if lines.len() == peer_items.len() {
+                for (item, line) in peer_items.iter().zip(&lines) {
+                    item.set_text(line);
+                }
+            } else {
+                for item in peer_items.drain(..) {
+                    let _ = menu_handle.remove(&item);
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    let item = MenuItem::new(line, false, None);
+                    let _ = menu_handle.insert(&item, 1 + i);
+                    peer_items.push(item);
+                }
+            }
             for (i, (item, sc)) in share_lines.iter().zip(&config.shares).enumerate() {
                 item.set_text(s.share_line(i, &sc.root));
             }
@@ -268,7 +286,7 @@ mod win {
                 *level = now;
             }
         };
-        refresh(&mut level);
+        refresh(&mut level, &mut peer_items);
         let hwnd = tray.window_handle();
         unsafe { SetWindowSubclass(hwnd, Some(close_proc), CLOSE_SUBCLASS, 0) };
         tracing::info!("tray ready");
@@ -284,7 +302,7 @@ mod win {
                 DispatchMessageW(&msg);
             }
             if msg.message == WM_TIMER {
-                refresh(&mut level);
+                refresh(&mut level, &mut peer_items);
             }
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
                 if let TrayIconEvent::DoubleClick {
