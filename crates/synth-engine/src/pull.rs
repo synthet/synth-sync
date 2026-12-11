@@ -467,6 +467,10 @@ pub(crate) struct WriteGate {
     lock: Arc<tokio::sync::RwLock<()>>,
     /// Set by `close`: the write side, held for good so no new write can start.
     closed: Arc<tokio::sync::OnceCell<tokio::sync::OwnedRwLockWriteGuard<()>>>,
+    /// Test hook: every write through this gate waits this long before it starts, so a test
+    /// can stop a fetch while a write is in flight.
+    #[cfg(test)]
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WriteGate {
@@ -479,7 +483,15 @@ impl WriteGate {
         for g in gates {
             leases.push(g.lock.clone().read_owned().await);
         }
+        #[cfg(test)]
+        let delay = gates
+            .iter()
+            .map(|g| g.delay_ms.load(std::sync::atomic::Ordering::SeqCst))
+            .max()
+            .unwrap_or(0);
         Ok(tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            std::thread::sleep(std::time::Duration::from_millis(delay));
             let r = f();
             drop(leases);
             r
@@ -778,6 +790,153 @@ mod tests {
         late.abort();
         let second = tokio::time::timeout(std::time::Duration::from_secs(5), node.shutdown());
         assert!(second.await.is_ok(), "a second shutdown hung");
+    }
+
+    /// af-3f4qp: a real fetch whose block 1 no peer can serve fails while the write of block 0
+    /// is still running. `fetch_blocks` must return only after that write, and nothing may
+    /// write to the staging file afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_fetch_returns_only_after_its_block_writes() {
+        use synth_core::protocol::{Message, PROTOCOL_VERSION};
+        use synth_core::{BLOCK_SIZE, RelPath, VersionVector};
+        use synth_transport::{Transport, read_msg, write_msg};
+        let secs = std::time::Duration::from_secs;
+        let ms = std::time::Duration::from_millis;
+        let dir = tempfile::tempdir().unwrap();
+        let (me, peer_id, share) = (DeviceId([7; 32]), DeviceId([5; 32]), ShareId([42; 16]));
+        let root = dir.path().join("share");
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = crate::NodeConfig {
+            name: "fetcher".into(),
+            db_path: dir.path().join("index.db"),
+            shares: vec![crate::ShareConfig {
+                id: share,
+                root: root.clone(),
+                members: vec![crate::Member {
+                    device: peer_id,
+                    role: Role::ReadWrite,
+                }],
+                self_role: Role::ReadWrite,
+                case_insensitive: None,
+                ignore: vec![],
+                keep_versions_days: 30,
+                max_delete_percent: 50,
+            }],
+            peers: vec![synth_transport::PeerAddr {
+                id: peer_id,
+                addrs: vec![],
+                hosts: vec![],
+            }],
+            scan_interval: secs(3600),
+            dial_interval: ms(50),
+            dial_backoff_max: ms(400),
+            pull_interval: secs(3600),
+            watch: false,
+        };
+        let net = synth_transport::memory::MemoryNetwork::new();
+        let peer = net.endpoint(peer_id);
+        let node = crate::Node::start(cfg, Arc::new(net.endpoint(me)))
+            .await
+            .unwrap();
+
+        // A raw-protocol peer: finish the handshake, then serve block 0 and answer block 1
+        // "unavailable" 100 ms after block 0 went out.
+        let conn = tokio::time::timeout(secs(5), peer.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut w, mut r) = conn.accept_bi().await.unwrap();
+        assert!(matches!(
+            read_msg(&mut r).await.unwrap(),
+            Some(Message::Hello { .. })
+        ));
+        write_msg(
+            &mut w,
+            &Message::Hello {
+                version: PROTOCOL_VERSION,
+                device_name: "peer".into(),
+                shares: vec![share],
+            },
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _w = w;
+            while let Ok(Some(_)) = read_msg(&mut r).await {}
+        });
+        let b0 = vec![1u8; BLOCK_SIZE as usize];
+        let b1 = vec![2u8; BLOCK_SIZE as usize];
+        let served0 = Arc::new(tokio::sync::Notify::new());
+        let (data0, s0) = (b0.clone(), served0.clone());
+        tokio::spawn(async move {
+            while let Ok((mut bw, mut br)) = conn.accept_bi().await {
+                let (data0, s0) = (data0.clone(), s0.clone());
+                tokio::spawn(async move {
+                    let Ok(Some(Message::BlockRequest { index, .. })) = read_msg(&mut br).await
+                    else {
+                        return;
+                    };
+                    let reply = if index == 0 {
+                        BlockResponse::Data(data0)
+                    } else {
+                        s0.notified().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        BlockResponse::Unavailable
+                    };
+                    let _ = write_msg(&mut bw, &Message::BlockResponse(reply)).await;
+                    if index == 0 {
+                        s0.notify_one();
+                    }
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut bw).await;
+                });
+            }
+        });
+        for _ in 0..250 {
+            if node.0.conn_to(&peer_id).is_some() {
+                break;
+            }
+            tokio::time::sleep(ms(20)).await;
+        }
+        assert!(
+            node.0.conn_to(&peer_id).is_some(),
+            "the node connects to the peer"
+        );
+
+        let whole: Vec<u8> = [b0.as_slice(), b1.as_slice()].concat();
+        let e = FileEntry {
+            path: RelPath::parse("two.bin").unwrap(),
+            kind: EntryKind::File,
+            version: VersionVector::default().bumped(peer_id.short(), 1),
+            deleted: false,
+            size: whole.len() as u64,
+            mtime_ns: 0,
+            hash: *blake3::hash(&whole).as_bytes(),
+            blocks: vec![*blake3::hash(&b0).as_bytes(), *blake3::hash(&b1).as_bytes()],
+            modified_by: peer_id,
+        };
+        let staged = synth_fs::part_path(&root, &e.hash).unwrap();
+        // Block 0's write takes 500 ms; block 1 fails about 100 ms into it.
+        node.0
+            .block_writes
+            .delay_ms
+            .store(500, std::sync::atomic::Ordering::SeqCst);
+        let res = fetch_blocks(&node.0, &share, &e, &[peer_id], &[false, false], &staged).await;
+        let err = res.expect_err("block 1 is unavailable");
+        assert!(err.to_string().contains("unavailable"), "{err:#}");
+        let at_return = std::fs::read(&staged).ok();
+        tokio::time::sleep(ms(900)).await;
+        let later = std::fs::read(&staged).ok();
+        assert!(
+            at_return
+                .as_deref()
+                .is_some_and(|d| d.len() >= b0.len() && d[..b0.len()] == b0[..]),
+            "fetch_blocks returned before the write of block 0 finished"
+        );
+        assert_eq!(
+            at_return, later,
+            "the staging file changed after the fetch failed"
+        );
+        node.shutdown().await;
     }
 
     #[test]
