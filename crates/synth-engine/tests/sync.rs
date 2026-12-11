@@ -1874,3 +1874,36 @@ async fn peer_states_report_failed_dials_the_connection_and_its_end() {
     .await;
     assert!(a.peer_states()[0].disconnected_at.is_some());
 }
+
+/// [af-ke1vf] A connection that ends before its control handshake was never up, so its end is
+/// not reported as a disconnect.
+#[tokio::test]
+async fn a_connection_dropped_before_its_handshake_is_not_a_disconnect() {
+    let h = Harness::new();
+    let fake = h.net.endpoint(dev(2));
+    let a = h.start(Spec::rw(1, &[2])).await;
+    // A dials device 2. The fake peer reads A's Hello and hangs up without answering.
+    let conn = tokio::time::timeout(Duration::from_secs(5), fake.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_w, mut r) = conn.accept_bi().await.unwrap();
+    assert!(matches!(
+        read_msg(&mut r).await.unwrap(),
+        Some(Message::Hello { .. })
+    ));
+    assert_eq!(a.connected_peers().len(), 1, "A holds the connection");
+    conn.close();
+    fake.close().await;
+    // Device 2 is gone: A's later dials fail, and no connection is left.
+    wait_until("A's connection ended and a dial failed", 15, || {
+        a.connected_peers().is_empty() && a.peer_states()[0].failed_dials >= 1
+    })
+    .await;
+    let s = a.peer_states().remove(0);
+    assert_eq!(s.connected, None);
+    assert_eq!(
+        s.disconnected_at, None,
+        "a connection that never completed its handshake did not disconnect"
+    );
+}
