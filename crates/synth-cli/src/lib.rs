@@ -2,6 +2,7 @@
 //! node startup, key protection, single instance per home, autostart, tray status and the
 //! size-capped log file.
 pub mod config;
+pub mod folder_icon;
 pub mod instance;
 pub mod keyacl;
 pub mod logfile;

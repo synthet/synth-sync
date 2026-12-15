@@ -58,7 +58,10 @@ enum Cmd {
         /// Do not create the "Synth Sync" desktop shortcut.
         #[arg(long)]
         no_shortcut: bool,
-        /// Only update the programs, icon and shortcut; leave start at logon as it is.
+        /// Do not give the share folders the folder icon with the Synth Sync badge.
+        #[arg(long)]
+        no_folder_icon: bool,
+        /// Only update the programs, icons and shortcut; leave start at logon as it is.
         #[arg(long)]
         no_autostart: bool,
     },
@@ -213,6 +216,7 @@ async fn main() -> Result<()> {
         Cmd::Install {
             start,
             no_shortcut,
+            no_folder_icon,
             no_autostart,
         } => {
             let dir = synth_cli::logon::install_dir()
@@ -239,6 +243,23 @@ async fn main() -> Result<()> {
                     &dir,
                 )?;
                 println!("desktop shortcut {}", lnk.display());
+            }
+            if cfg!(windows) && !no_folder_icon && home.join("config.json").exists() {
+                // Cosmetic, so a failure is reported and the install goes on.
+                let folder_icon = dir.join(synth_cli::folder_icon::ICON_FILE);
+                match synth_cli::folder_icon::compose(&icon, &folder_icon) {
+                    Ok(()) => {
+                        for s in load(&home)?.shares {
+                            match synth_cli::folder_icon::apply(&s.root, &folder_icon) {
+                                Ok(()) => println!("folder icon {}", s.root.display()),
+                                Err(e) => {
+                                    eprintln!("folder icon {}: not set: {e:#}", s.root.display())
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("folder icon: not created: {e:#}"),
+                }
             }
             if no_autostart {
                 println!("start at logon: left unchanged");
