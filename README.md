@@ -51,7 +51,7 @@ configure. There is no discovery service, no relays (unless you add your own) an
 | `benchmarks/transport-bench` | Standalone Iroh vs libp2p loopback benchmark |
 | `scripts/` | End-to-end, strace analysis and license inventory scripts |
 
-## Try it (two devices on one LAN)
+## Quick start (two devices on one LAN)
 
 ```bash
 cargo build --release
