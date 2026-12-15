@@ -50,7 +50,7 @@ pub fn read(lnk: &Path) -> Result<(String, String, String)> {
 
 /// Run a short PowerShell script; values travel as environment variables, never spliced
 /// into the script text, so paths with spaces or quotes cannot break or inject into it.
-fn powershell(script: &str, env: &[(&str, &std::ffi::OsStr)]) -> Result<String> {
+pub(crate) fn powershell(script: &str, env: &[(&str, &std::ffi::OsStr)]) -> Result<String> {
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!(
