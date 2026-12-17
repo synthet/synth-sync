@@ -168,8 +168,8 @@ registered locally was left alone. If Defender flags a build you trust, report i
 Windows 11 puts new tray icons in the overflow (^) at first; drag it onto the taskbar to keep it
 visible.
 
-The icon is the Synth app-icon family mark for Synth Sync (two arrows round a loop on the dark
-plate). Masters are in `assets/icons/` (`mark.svg`, `mark-32.svg`, `mark-16.svg`); `assets/icons/out/`
+The icon is the Synth app-icon family mark for Synth Sync (two folded arrows forming an S, split
+by a diagonal break, on the dark plate). Masters are in `assets/icons/` (`mark.svg`, `mark-32.svg`, `mark-16.svg`); `assets/icons/out/`
 holds the rendered set from the family renderer. The executables embed `app.ico`; the tray adds a
 status dot (grey waiting for peers, amber attention, red not syncing) and shows the plain mark when
 everything is up to date.
