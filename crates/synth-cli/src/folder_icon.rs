@@ -66,7 +66,8 @@ pub fn compose(badge: &Path, out: &Path) -> Result<()> {
 }
 
 /// Windows PowerShell: folder image (imageres.dll, resource 3) plus the badge in the lower-left
-/// corner, a little larger at small sizes so it stays readable, saved as a multi-size .ico.
+/// corner, saved as a multi-size .ico. The badge is never scaled, because that blurs it: from 24 px
+/// up it is a size that the app icon holds, and below that the 11 px drawing in `$tiny`.
 const COMPOSE: &str = r#"
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -84,17 +85,37 @@ function Get-IconBitmap($file, $index, $size) {
   [Drawing.Icon]::FromHandle($h[0]).ToBitmap()
 }
 $sizes = 16, 20, 24, 32, 40, 48, 64, 96, 128, 256
-$badge = Get-IconBitmap $env:SS_BADGE 0 256
+$badgeSize = @{ 24 = 16; 32 = 16; 40 = 24; 48 = 24; 64 = 32; 96 = 48; 128 = 64; 256 = 128 }
+# The S of two arrows on its dark plate: '#' plate, 'o' glyph, '.' the folder shows through.
+$tiny = '.#########.',
+        '###########',
+        '#######o###',
+        '##ooooooo##',
+        '##o########',
+        '##ooooooo##',
+        '########o##',
+        '##ooooooo##',
+        '###o#######',
+        '###########',
+        '.#########.'
+$ink = @{ [char]'#' = [Drawing.Color]::FromArgb(0x10, 0x10, 0x14); [char]'o' = [Drawing.Color]::FromArgb(0xA9, 0xB7, 0xC6) }
 $images = New-Object Collections.Generic.List[byte[]]
 foreach ($s in $sizes) {
   $canvas = New-Object Drawing.Bitmap $s, $s, ([Drawing.Imaging.PixelFormat]::Format32bppArgb)
   $g = [Drawing.Graphics]::FromImage($canvas)
   $g.InterpolationMode = 'HighQualityBicubic'; $g.PixelOffsetMode = 'HighQuality'
   $g.DrawImage((Get-IconBitmap "$env:SystemRoot\System32\imageres.dll" -3 $s), 0, 0, $s, $s)
-  $share = if ($s -le 24) { 0.62 } elseif ($s -le 48) { 0.56 } else { 0.5 }
-  $b = [int][Math]::Round($s * $share)
-  $g.DrawImage($badge, 0, $s - $b, $b, $b)
+  $b = $badgeSize[$s]
+  if ($b) { $g.DrawImageUnscaled((Get-IconBitmap $env:SS_BADGE 0 $b), 0, $s - $b) }
   $g.Dispose()
+  if (-not $b) {
+    for ($y = 0; $y -lt $tiny.Count; $y++) {
+      for ($x = 0; $x -lt $tiny[$y].Length; $x++) {
+        $c = $ink[$tiny[$y][$x]]
+        if ($c) { $canvas.SetPixel($x, $s - $tiny.Count + $y, $c) }
+      }
+    }
+  }
   $m = New-Object IO.MemoryStream
   $canvas.Save($m, [Drawing.Imaging.ImageFormat]::Png)
   $images.Add($m.ToArray())
