@@ -1,4 +1,6 @@
-# Synth Sync (Phase 1 spike)
+<img src="assets/icons/out/png/256.png" width="96" height="96" alt="Synth Sync icon">
+
+# Synth Sync
 
 Peer-to-peer folder synchronization with **no vendor infrastructure**: devices dial each other
 by public key over QUIC ([Iroh](https://github.com/n0-computer/iroh)) at addresses you
